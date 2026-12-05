@@ -876,6 +876,7 @@ tr[data-line-row] td{vertical-align:top;padding:6px}
 #update-bar [data-update-later]{background:transparent;border:0;color:#cfd8e3;font-size:20px;line-height:1;padding:2px 4px;cursor:pointer}
 @media print{#update-bar{display:none!important}}
 
+.badge.pay-cancelled{background:#eef1f4;color:#5b6b7b}
 .badge.pastdue{background:#fde8e8;color:#a32020;margin-top:4px}
 
 /* ---------- Toast ---------- */
@@ -1567,6 +1568,14 @@ function blankPayment(){
   return { status:"unbilled", amountPaid:0, method:"", ref:"", url:"", invoicedAt:null, paidAt:null };
 }
 function payBadge(job){
+  /* R8c: a cancelled job kept its "Invoiced" from before, on purpose (so
+     un-cancelling restores it), but the Invoices page leaves cancelled work
+     out — so the row claimed an invoice nobody could find. Say both. */
+  if (job.status === "cancelled" && Store.payState(job) !== "unbilled"){
+    const st = Store.payState(job);
+    const label = st === "paid" ? "Paid · job cancelled" : "Was invoiced · job cancelled";
+    return `<span class="badge pay-cancelled" data-pay-cancelled><span class="dot"></span>${esc(label)}</span>`;
+  }
   const via = Store.billedVia(job);
   if (via){
     const st = via.state;
@@ -7838,7 +7847,7 @@ function viewCustomers(){
         <tr class="clickable" data-customer="${r.c.id}">
           <td><div class="t-strong">${esc(r.c.name)}</div>${r.c.notes?`<div class="t-sub">📌 ${esc(r.c.notes.slice(0,48))}${r.c.notes.length>48?"…":""}</div>`:""}</td>
           <td><div>${esc(fmtPhone(r.c.phone))}</div>${r.c.email?`<div class="t-sub">${esc(r.c.email)}</div>`:""}</td>
-          <td><div>${esc(r.c.address)}</div><div class="t-sub">${esc(r.c.city)}</div></td>
+          <td><div>${r.c.address ? esc(r.c.address) : `<span class="t-sub">No street address</span>`}</div><div class="t-sub">${esc(r.c.city)}</div></td>
           <td class="num">${r.count}</td>
           <td class="num">${r.open?`<span class="chip" style="background:var(--blue-soft);color:#105585">${r.open}</span>`:"—"}</td>
           <td class="t-sub">${r.last?esc(fmtDate(r.last.scheduledDate)):"—"}</td>
@@ -8483,8 +8492,21 @@ function openJob(id){
               <span class="linkish" data-job="${k.id}">PO ${esc(k.no)}</span>
               <span>${esc(Store.workLabel(k.type, k.service))}</span>
               <span class="t-sub">${esc(money(Store.jobTotal(k)))}</span>
+              ${k.status !== "complete" ? `<span class="badge pastdue" data-kid-open style="margin-top:0">${esc(STATUS_LABEL[k.status] || k.status)} — not finished</span>` : ""}
               <button class="btn sm ghost" data-bill-apart="${k.id}:${j.id}">bill separately</button>
             </div>`).join("")}
+            ${(() => {
+              /* R8h: two changes of scope still Scheduled, on an invoice marked
+                 Paid. The app attaches a change of scope when it is quoted, which
+                 is right — but once the invoice has gone, say it out loud. */
+              const open = kids.filter(k => k.status !== "complete");
+              const st = Store.payState(j);
+              if (!open.length || st === "unbilled") return "";
+              return `<div class="legal-note" data-bill-openkids style="margin-top:10px">
+                <strong>${open.length} of these ${open.length===1?"isn't":"aren't"} marked finished, but this invoice is ${st === "paid" ? "marked paid" : "already out"}.</strong>
+                If the work was done, mark ${open.length===1?"it":"them"} Complete. If it wasn't, the invoice
+                charged for work that hasn't happened yet. Nothing is changed for you.</div>`;
+            })()}
             <div class="t-sub" style="margin-top:8px">Invoice total
               ${esc(money(Store.invoiceTotal(j)))}${Store.taxRate() ? " including GST" : ""}.</div>
           </dd></div>`;
@@ -8652,7 +8674,15 @@ function openJob(id){
         const pay = own;
         const total = Store.jobTotal(j);
         const bal = Store.balance(j);
-        return `
+        const cancelNote = j.status === "cancelled" && pay.status !== "unbilled" ? `
+          <div class="legal-note" data-cancel-paynote style="margin:0 0 12px">
+            <strong>This job is cancelled, and it was marked ${pay.status === "paid" ? "Paid" : "Invoiced"} before that.</strong>
+            ${pay.status === "paid"
+              ? "Cancelled work is left out of the Invoices page and the money totals. If you refunded them, record that here; if the work really was done, it isn't cancelled."
+              : "Cancelled work is left out of the Invoices page and isn't counted as owed. If an invoice really went out, let them know it's void. If it never did, set Status to Not invoiced below."}
+            Nothing here is changed for you.
+          </div>` : "";
+        return `${cancelNote}
         <div class="card" style="margin-bottom:12px">
           <div class="money-row"><span class="mr-label">Job total</span>
             <span class="mr-val">${esc(money(total))}</span></div>
@@ -10465,7 +10495,9 @@ function materialsPanel(kind, rec){
 
     ${list.length ? `
       <div class="mat-sum">
-        ${left
+        ${left && kind === "job" && !isOpen(rec)
+          ? `<span class="t-sub" data-mat-closed>${left} never ticked as picked up · job ${rec.status === "cancelled" ? "cancelled" : "finished"}</span>`
+          : left
           ? `<span class="mat-left">${left} still to pick up</span>`
           : `<span class="mat-done">✓ everything's in the van</span>`}
         ${cost ? `<span class="mat-cost">${esc(money(cost))} of parts
@@ -11459,9 +11491,10 @@ function openCustomer(id){
           <div class="dl"><dt>Email</dt><dd>${esc(c.email)||"—"}</dd></div>
         </div>
         <div>
-          <div class="dl"><dt>Service address</dt><dd>${esc(c.address)||"—"}<br>
-            <span class="t-sub">${esc(c.city)}</span>
-            <span class="zone-chip" style="margin-left:6px">${esc(Store.zone(c.zone).label)} · ${esc(Store.zone(c.zone).eta)}</span></dd></div>
+          <div class="dl"><dt>Service address</dt><dd>${c.address ? esc(c.address) : `<span class="t-sub" data-no-street>No street address</span>`}<br>
+            <span class="t-sub">${esc(c.city)}</span></dd></div>
+          <div class="dl"><dt>Travel zone</dt><dd><span class="zone-chip" data-zone-chip>${esc(Store.zone(c.zone).label)} · ${esc(Store.zone(c.zone).eta)}</span>
+            <div class="t-sub" style="font-size:12px;margin-top:3px">Your setting, not worked out from the address. It's what "On my way" says.</div></dd></div>
           <div class="dl"><dt>Lifetime billed</dt><dd>${esc(money(billed))} · ${js.length} job${js.length===1?"":"s"}</dd></div>
         </div>
       </div>
