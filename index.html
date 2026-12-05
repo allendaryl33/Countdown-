@@ -1555,6 +1555,13 @@ function blankPayment(){
   return { status:"unbilled", amountPaid:0, method:"", ref:"", url:"", invoicedAt:null, paidAt:null };
 }
 function payBadge(job){
+  const via = Store.billedVia(job);
+  if (via){
+    const st = via.state;
+    const label = st === "unbilled" ? `Bills with PO ${via.parent.no}`
+      : `${st === "partial" ? "Part paid" : PAY_LABEL[st]} · on PO ${via.parent.no}`;
+    return `<span class="badge pay-${st}"><span class="dot"></span>${esc(label)}</span>`;
+  }
   const st = Store.payState(job);
   const label = st === "partial" ? "Part paid" : PAY_LABEL[st];
   return `<span class="badge pay-${st}"><span class="dot"></span>${esc(label)}</span>`;
@@ -3943,6 +3950,25 @@ const Store = {
     return p && p.id !== (job && job.id) ? p : null;
   },
   isBilledWithAnother(job){ return !!this.billParent(job); },
+  /* Where a billed-with job's money actually stands: on the invoice it went
+     on. Its own payment record is never filled in — the payment goes down
+     on the job that raised the invoice — so read alone it said Not invoiced,
+     $500 owing, for work paid in full a week earlier (R7-c, PO 1005).
+     Nothing here writes to either job; it only reads the invoice's state.
+     A part-paid invoice isn't split by job, so the job's own share of what
+     is still owed is not known and is not guessed. */
+  billedVia(job){
+    const par = this.billParent(job);
+    if (!par) return null;
+    const pay = par.payment || blankPayment();
+    const st = this.payState(par);
+    return { parent: par, state: st,
+      ref: pay.ref || (par.invoiceNo ? "INV-" + par.invoiceNo : ""),
+      paidAt: pay.paidAt || null,
+      invoiceOwed: st === "unbilled" ? null : this.balance(par),
+      // only "paid" settles this job's share for certain
+      balance: st === "paid" ? 0 : null };
+  },
   billChildren(job){
     if (!job) return [];
     return this.data.jobs.filter(j => j.billWith === job.id
@@ -5749,8 +5775,10 @@ function stopCard(j){
   const addr = custAddr(j.customerId);
   const next = NEXT_STATUS[j.status];
   const missing = Store.missingFor(j);
-  const paid = Store.payState(j);
-  const bal = Store.balance(j);
+  // billed on another job's invoice: that card carries the money, not this one
+  const via = Store.billedVia(j);
+  const paid = via ? via.state : Store.payState(j);
+  const bal = via ? 0 : Store.balance(j);
   const mapQ = encodeURIComponent(addr + ", AB");
   const tel = String(c && c.phone || "").replace(/\D/g,"");
 
@@ -8343,7 +8371,33 @@ function openJob(id){
 
       <div class="section-title" style="margin-top:22px">Payment</div>
       ${(() => {
-        const pay = j.payment || blankPayment();
+        const via = Store.billedVia(j);
+        const own = j.payment || blankPayment();
+        /* Billed on another job's invoice and nothing ever recorded on this
+           one: say where the money is. If something was recorded here
+           (before it was attached), it is still shown below, not hidden. */
+        if (via && own.status === "unbilled" && !(Number(own.amountPaid) > 0)) {
+          const p = via.parent, st = via.state;
+          const where = `<span class="linkish" data-job="${p.id}">PO ${esc(p.no)}</span>${via.ref ? `, ${esc(via.ref)}` : ""}`;
+          const line = st === "paid" ? `Billed with ${where} — paid${via.paidAt ? " " + esc(fmtDate(ymd(new Date(via.paidAt)))) : ""}.`
+            : st === "unbilled" ? `Goes on ${where}'s invoice. That invoice hasn't gone out yet.`
+            : `Billed with ${where}. ${st === "partial" ? "Part paid" : "Invoiced, not paid"} —
+               ${esc(money(via.invoiceOwed))} still owing on that invoice.`;
+          return `
+          <div class="card" style="margin-bottom:12px" data-billed-via="${p.id}">
+            <div class="money-row"><span class="mr-label">This job's total</span>
+              <span class="mr-val">${esc(money(Store.jobTotal(j)))}</span></div>
+            <div class="money-row"><span class="mr-label">Status</span>
+              <span class="mr-val">${payBadge(j)}</span></div>
+            <div class="money-row" style="border-bottom:0"><span class="mr-label">Balance</span>
+              <span class="mr-val" style="color:${via.balance === 0 ? "var(--green)" : "var(--muted)"}">${
+                via.balance === 0 ? esc(money(0)) : "on that invoice"}</span></div>
+          </div>
+          <p class="t-sub" style="margin:0 0 4px">${line}${st === "partial" || st === "invoiced"
+            ? " A part payment isn't split by job, so this job's own share of it isn't worked out." : ""}
+            Payments go down on PO ${esc(p.no)}.</p>`;
+        }
+        const pay = own;
         const total = Store.jobTotal(j);
         const bal = Store.balance(j);
         return `
