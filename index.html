@@ -876,6 +876,8 @@ tr[data-line-row] td{vertical-align:top;padding:6px}
 #update-bar [data-update-later]{background:transparent;border:0;color:#cfd8e3;font-size:20px;line-height:1;padding:2px 4px;cursor:pointer}
 @media print{#update-bar{display:none!important}}
 
+.badge.pastdue{background:#fde8e8;color:#a32020;margin-top:4px}
+
 /* ---------- Toast ---------- */
 #toasts{position:fixed;bottom:20px;right:20px;z-index:300;display:flex;flex-direction:column;gap:8px}
 .toast{
@@ -5811,6 +5813,16 @@ function custAddr(id){
   return c ? [c.address, c.city].filter(Boolean).join(", ") : "";
 }
 function isOpen(j){ return !["complete","cancelled"].includes(j.status); }
+/* R8a: still open, and the day it was booked for has gone. PO 1005E and
+   1005F sat Scheduled for Nov 8 and 9 into December while the dashboard said
+   everything was fine and Today said nothing was booked. Not a guess at what
+   happened — just that the date is behind it and nobody has said. */
+function isPastDue(j){ return isOpen(j) && !!j.scheduledDate && j.scheduledDate < todayStr(); }
+function pastDueBadge(j){
+  if (!isPastDue(j)) return "";
+  const n = daysBetween(j.scheduledDate, todayStr());
+  return `<span class="badge pastdue" data-pastdue>Past due · ${n} day${n===1?"":"s"}</span>`;
+}
 
 function jobRows(list, opts){
   opts = opts || {};
@@ -5827,12 +5839,12 @@ function jobRows(list, opts){
       <td><div>${esc(j.type)}</div><div class="t-sub">${priorityBadge(j.priority)}</div></td>
       <td>
         <div>${j.scheduledDate ? esc(fmtDate(j.scheduledDate)) : '<span class="t-sub">Not scheduled</span>'}</div>
-        <div class="t-sub">${esc(j.window||"")}</div>
+        <div class="t-sub">${esc(j.window||"")}</div>${pastDueBadge(j)}
       </td>
       <td>${techPill(j.techId)}</td>
       <td>${statusBadge(j.status)}</td>
-      <td>${j.status==="complete"||Store.payState(j)!=="unbilled" ? payBadge(j) : ""}</td>
-      <td class="num t-sub">${j.status==="complete" ? esc(money(Store.jobTotal(j))) : ""}</td>
+      <td>${j.status==="complete"||Store.payState(j)!=="unbilled" ? payBadge(j) : '<span class="t-sub">—</span>'}</td>
+      <td class="num t-sub">${j.status==="complete" ? esc(money(Store.jobTotal(j))) : "—"}</td>
     </tr>`).join("");
 }
 
@@ -5917,6 +5929,25 @@ function viewToday(){
          <div style="font-weight:600;color:var(--text);margin-bottom:4px">Nothing booked for today.</div>
          <div>Take a call, or check the week.</div>
        </div>`}
+
+  ${(() => {
+    const late = Store.data.jobs.filter(isPastDue)
+      .sort((a,b) => a.scheduledDate.localeCompare(b.scheduledDate));
+    if (!late.length) return "";
+    return `<div class="sec-head" data-today-pastdue>Past their date, still open</div>
+    ${late.slice(0,6).map(j => `
+      <div class="stop" data-job="${j.id}" style="cursor:pointer;border-left-color:var(--red)">
+        <div class="stop-main">
+          <div class="stop-when"><div class="w">${esc(fmtDate(j.scheduledDate))}</div>
+            <div class="n">PO ${esc(j.no)}</div></div>
+          <div class="stop-body">
+            <div class="cust">${esc(custName(j.customerId))}</div>
+            <div class="addr">${esc(Store.workLabel(j.type, j.service))} · still ${esc(STATUS_LABEL[j.status] || j.status)}</div>
+          </div>
+        </div>
+      </div>`).join("")}
+    ${late.length > 6 ? `<div class="t-sub" style="margin:4px 2px 0">and ${late.length - 6} more on the Jobs page.</div>` : ""}`;
+  })()}
 
   ${done.length ? `<div class="sec-head">Finished today</div>${done.map(stopCard).join("")}` : ""}
 
@@ -6005,6 +6036,8 @@ function viewDashboard(){
   const emergencies = jobs.filter(j => j.priority === "Emergency" && isOpen(j));
   const weekAgo = addDays(t, -7);
   const doneWeek = jobs.filter(j => j.status === "complete" && (j.scheduledDate||"") >= weekAgo);
+  const doneAll = jobs.filter(j => j.status === "complete").length;
+  const pastDue = jobs.filter(isPastDue).sort((a,b) => a.scheduledDate.localeCompare(b.scheduledDate));
   const billedWeek = doneWeek.reduce((s,j) => s + Store.jobTotal(j), 0);
   const inProgress = today.filter(j => j.status === "in_progress").length;
 
@@ -6032,8 +6065,8 @@ function viewDashboard(){
       <div class="foot">${unassignedToday.length} of them today</div></div>
     <div class="stat ${emergencies.length?'alert':''}"><div class="label">Open emergencies</div><div class="value">${emergencies.length}</div>
       <div class="foot">${emergencies.filter(j=>!j.techId).length} unassigned</div></div>
-    <div class="stat"><div class="label">Completed · 7 days</div><div class="value">${doneWeek.length}</div>
-      <div class="foot">${esc(money(billedWeek))} billed</div></div>
+    <div class="stat"><div class="label">Completed in the last 7 days</div><div class="value">${doneWeek.length}</div>
+      <div class="foot">${esc(money(billedWeek))} billed · ${doneAll} complete in all</div></div>
     <div class="stat"><div class="label">Open work</div><div class="value">${jobs.filter(isOpen).length}</div>
       <div class="foot">across ${Store.data.customers.length} customers</div></div>
     <div class="stat"><div class="label">Estimates out for decision</div><div class="value">${estSent.length}</div>
@@ -6098,6 +6131,20 @@ function viewDashboard(){
       <div class="card">
         <div class="card-head"><h3>Needs attention</h3></div>
         <div class="card-body" style="padding:8px 0">
+          ${pastDue.length ? `
+            <div class="clickable" data-pastdue-head style="padding:10px 16px;border-bottom:1px solid #f2f5f8;cursor:pointer">
+              <div class="t-strong" style="color:var(--red)">${pastDue.length} job${pastDue.length===1?"":"s"} past ${pastDue.length===1?"its":"their"} scheduled date</div>
+              <div class="t-sub">Still open — finish, reschedule or cancel ${pastDue.length===1?"it":"them"}.</div>
+            </div>
+            ${pastDue.slice(0,4).map(j => `
+            <div class="clickable" data-job="${j.id}" style="padding:10px 16px;border-bottom:1px solid #f2f5f8;cursor:pointer">
+              <div style="display:flex;gap:8px;align-items:center;margin-bottom:3px">
+                ${pastDueBadge(j)}
+                <span class="t-sub" style="margin-left:auto">${esc(fmtDate(j.scheduledDate))}</span>
+              </div>
+              <div class="t-strong">${esc(custName(j.customerId))} <span class="t-sub">· PO ${esc(j.no)}</span></div>
+              <div class="t-sub">${esc(Store.workLabel(j.type, j.service))} · still ${esc(STATUS_LABEL[j.status] || j.status)}</div>
+            </div>`).join("")}` : ""}
           ${needs.length ? needs.map(j => `
             <div class="clickable" data-job="${j.id}" style="padding:10px 16px;border-bottom:1px solid #f2f5f8;cursor:pointer">
               <div style="display:flex;gap:8px;align-items:center;margin-bottom:3px">
@@ -6107,7 +6154,7 @@ function viewDashboard(){
               <div class="t-strong">${esc(custName(j.customerId))}</div>
               <div class="t-sub">${esc(j.type)} · no technician assigned</div>
             </div>`).join("")
-          : `<div class="empty" style="padding:26px"><div class="big">✅</div>Everything is assigned.</div>`}
+          : pastDue.length ? "" : `<div class="empty" style="padding:26px"><div class="big">✅</div>Everything is assigned.</div>`}
         </div>
       </div>
 
@@ -6124,9 +6171,11 @@ function viewDashboard(){
       </div>` : ""}
 
       ${(() => {
-        const toBill = Store.toInvoice();
+        /* R8b: the same list and the same sum as the Invoices page, so the
+           two can't disagree. A finished $0 job is not ready to invoice. */
+        const toBill = Store.invToSend();
         const owed = Store.outstanding();
-        const toBillSum = toBill.reduce((s,j) => s + Store.jobTotal(j), 0);
+        const toBillSum = toBill.reduce((s,j) => s + Store.invoiceTotal(j), 0);
         const owedSum = owed.reduce((s,j) => s + Store.balance(j), 0);
         if (!toBill.length && !owed.length) return "";
         return `
@@ -6869,14 +6918,18 @@ function viewTimeMoney(){
     const ms = list.reduce((s,j) => s + Store.jobTotalMs(j), 0);
     const billed = list.reduce((s,j) => s + Store.jobTotal(j), 0);
     const mat = list.reduce((s,j) => s + (Number(j.materialCost) || 0), 0);
-    const hrs = hoursOf(ms);
+    /* R8p: worked from the hours as shown (one decimal), so the rate on
+       screen is the billed figure over the hours on screen — anyone with a
+       calculator gets the same answer. Unrounded, $5,405 over 40.585h read
+       $133.18 beside "40.6", which divides to $133.13. */
+    const hrs = Math.round(hoursOf(ms) * 10) / 10;
     return { n:list.length, hrs, billed, mat, net: billed - mat,
              rate: hrs > 0 ? (billed - mat) / hrs : null };
   };
   const all = row(timed);
 
   const byType = [...new Set(timed.map(j => j.type))]
-    .map(type => Object.assign({ type }, row(timed.filter(j => j.type === type))))
+    .map(type => Object.assign({ type: type || "No work type set", untyped: !type }, row(timed.filter(j => j.type === type))))
     .sort((a,b) => (a.rate ?? 1e9) - (b.rate ?? 1e9));
 
   /* Billed, by line tag, over every finished job in the window — timed or
@@ -6970,7 +7023,7 @@ function viewTimeMoney(){
     <tbody>
       ${byType.map(t => `
         <tr>
-          <td class="t-strong">${esc(t.type)}</td>
+          <td class="${t.untyped ? "t-sub" : "t-strong"}" data-type-cell>${esc(t.type)}</td>
           <td class="num">${t.n}</td>
           <td class="num">${t.hrs.toFixed(1)}</td>
           <td class="num">${esc(fmtDur(t.hrs / t.n * 3600000))}</td>
@@ -6984,7 +7037,7 @@ function viewTimeMoney(){
 
   ${byType.length && byType[0].rate != null && byType[0].rate < target ? `
     <div class="callout" style="border-left:4px solid var(--amber);background:var(--amber-soft);padding:14px 16px;border-radius:0 6px 6px 0;margin-top:14px;font-size:14px;color:#9c5712">
-      <strong>${esc(byType[0].type)} is your thinnest work at ${esc(rateText(byType[0].rate))}.</strong>
+      <strong>${byType[0].untyped ? "Jobs with no work type set are" : esc(byType[0].type) + " is"} your thinnest work at ${esc(rateText(byType[0].rate))}.</strong>
       To hit ${esc(money(target))}/hr on the ${byType[0].n} you've done, the average price would need to be
       about ${esc(money((target * byType[0].hrs + byType[0].mat) / byType[0].n))} instead of ${esc(money(byType[0].billed / byType[0].n))}.
     </div>` : ""}
@@ -7015,7 +7068,8 @@ function viewTimeMoney(){
     <thead><tr><th>Sub work</th><th class="num">Billed</th><th class="num">Paid to subs</th><th class="num">Margin</th></tr></thead>
     <tbody>${subJobs.map(({ j, billed, paid }) => `<tr class="clickable" data-job="${j.id}">
       <td><span class="t-strong">PO ${esc(j.no)}</span> <span class="t-sub">${esc(custName(j.customerId))}</span></td>
-      <td class="num">${billed ? esc(money(billed)) : `<span class="t-sub">no Sub line</span>`}</td>
+      <td class="num">${billed ? esc(money(billed)) : `<span class="t-sub">${Store.jobIsFlat(j)
+        ? "inside the flat price" : "no Sub line"}</span>`}</td>
       <td class="num">${paid ? esc(money(paid)) : `<span class="t-sub">none ticked</span>`}</td>
       <td class="num ${billed && paid && billed < paid ? "rate-bad" : ""}">${billed && paid
         ? esc(money(cents(billed - paid))) : `<span class="t-sub">—</span>`}</td></tr>`).join("")}
@@ -7024,6 +7078,9 @@ function viewTimeMoney(){
         <td class="num t-strong">${both.length ? esc(money(subTot.margin)) : "—"}</td></tr>
     </tbody>
   </table></div>
+  ${subJobs.some(x => !x.billed && Store.jobIsFlat(x.j)) ? `<p class="t-sub" data-sub-flatnote style="margin-top:6px;max-width:70ch">
+    "Inside the flat price" means the customer paid for the sub work as part of one agreed price, so it
+    isn't a loss — there's just no separate line to set the cost against.</p>` : ""}
   ${both.length < subJobs.length ? `<p class="t-sub" style="margin-top:6px;max-width:70ch">Margin is only worked out on the
     ${both.length} job${both.length === 1 ? "" : "s"} with both a Sub line billed and a Materials line ticked Sub —
     on the others one half is missing, so there's no honest number to show.</p>` : ""}` : ""}
@@ -7031,7 +7088,9 @@ function viewTimeMoney(){
     Billed is what customers were charged for each kind of line. "Paid to subs" is your Materials
     lines ticked Sub, at the cost you entered.${kinds.has("") ? ` "Not tagged" is lines with no tag, including jobs made before
     tags came across from estimates.` : ""}${kinds.has("__flatprice") ? ` A job quoted at one flat price
-    isn't split by line, so its price shows on its own.` : ""}
+    isn't split by line, so its price shows on its own.` : ""}${
+    kindRows.reduce((s,[,k]) => s + k.jobs, 0) > done.filter(j => Store.jobKindSplit(j).length).length
+      ? ` A job with more than one kind of line is counted in each of those rows, so the Jobs column can add up to more than the number of jobs.` : ""}
   </p>`}
 
   <div class="section-title">Quoting</div>
@@ -7048,8 +7107,9 @@ function viewTimeMoney(){
   </div></div>
 
   <p class="t-sub" style="margin-top:14px;max-width:70ch">
-    "You earn" is what you kept${costed ? " after parts" : ""} divided by the hours you actually
-    clocked, including the time spent quoting a job before it became one. It still isn't profit —
+    "You earn" is what you kept${costed ? " after parts" : ""} divided by the hours on the tools.
+    Those hours already include the time spent quoting each job before it became one, so
+    "Hours quoting" is not added on top — it is shown so you can see it. It still isn't profit —
     fuel, insurance, the truck and the hours you don't bill for all come out of it.
   </p>`;
 }
@@ -7717,7 +7777,8 @@ function viewJobs(){
   if (f.when === "today")    list = list.filter(j => j.scheduledDate === t);
   if (f.when === "upcoming") list = list.filter(j => isOpen(j));
   if (f.when === "past")     list = list.filter(j => !isOpen(j));
-  if (f.when === "tobill")   list = Store.toInvoice();
+  if (f.when === "tobill")   list = Store.invToSend();
+  if (f.when === "pastdue")  list = list.filter(isPastDue);
   if (f.when === "unpaid")   list = Store.outstanding();
   if (f.status) list = list.filter(j => j.status === f.status);
   if (f.techId) list = list.filter(j => (j.techId||"") === (f.techId === "none" ? "" : f.techId));
@@ -7734,7 +7795,7 @@ function viewJobs(){
   return `
   <div class="toolbar">
     <select id="f-when">
-      ${opt("upcoming","Open jobs",f.when)}${opt("today","Today only",f.when)}
+      ${opt("upcoming","Open jobs",f.when)}${opt("today","Today only",f.when)}${opt("pastdue","Past their date",f.when)}
       ${opt("past","Closed jobs",f.when)}${opt("all","All jobs",f.when)}
       ${opt("tobill","Ready to invoice",f.when)}${opt("unpaid","Awaiting payment",f.when)}
     </select>
@@ -7745,7 +7806,7 @@ function viewJobs(){
     <div style="flex:1"></div>
     <span class="filter-note">${list.length} job${list.length===1?"":"s"}${
       (f.when==="tobill"||f.when==="unpaid")
-        ? ` · ${esc(money(list.reduce((sum,j) => sum + (f.when==="unpaid"?Store.balance(j):Store.jobTotal(j)), 0)))}`
+        ? ` · ${esc(money(list.reduce((sum,j) => sum + (f.when==="unpaid"?Store.balance(j):Store.invoiceTotal(j)), 0)))}`
         : ""}</span>
     <button class="btn sm accent" data-action="new-job">＋ New Job</button>
   </div>
@@ -8465,14 +8526,19 @@ function openJob(id){
             <td>Labor <span class="t-sub">@ ${esc(money(j.laborRate||0))}/hr</span></td>
             <td class="num"><input class="input" id="labor-hours" type="number" min="0" step="0.25" value="${esc(j.laborHours||0)}" style="width:70px"></td>
             <td class="num t-sub">hours${clockedH ? `<div class="t-sub clockhint${clockGap ? " gap" : ""}"
-              style="font-size:11px;white-space:nowrap">\u23f1 ${esc(clockedH.toFixed(2).replace(/\.?0+$/,""))}h on the clock</div>` : ""}</td>
+              style="font-size:11px;white-space:nowrap">\u23f1 ${esc(clockedH.toFixed(2).replace(/\.?0+$/,""))}h on the clock</div>` : ""}${
+              Store.jobIsFlat(j) && !(Number(j.laborHours) > 0) ? `<div class="t-sub" data-flat-nohours
+              style="font-size:11px;white-space:nowrap">flat price — not billed by the hour</div>` : ""}</td>
             <td class="num">${esc(money(laborTotal))}</td>
             <td class="num"><button class="btn sm" data-save-labor="${j.id}">✓</button></td>
           </tr>
-          <tr>
+          ${Store.jobIsFlat(j) ? `<tr>
+            <td colspan="3" style="text-align:right">Lines total</td>
+            <td class="num">${esc(money(partsTotal + laborTotal))}</td><td></td>
+          </tr>` : `<tr>
             <td colspan="3" class="t-strong" style="text-align:right">Job total</td>
             <td class="num t-strong">${esc(money(partsTotal + laborTotal))}</td><td></td>
-          </tr>
+          </tr>`}
           ${(() => { const h = kindSplitHtml(parts.concat((Number(j.laborHours)||0)
               ? [{ kind:"labor", qty: j.laborHours, price: j.laborRate }] : []));
             return h ? `<tr><td colspan="5" style="text-align:right">${h}</td></tr>` : ""; })()}
@@ -8486,21 +8552,41 @@ function openJob(id){
             <td class="num"><input class="input num" type="text" inputmode="decimal"
                  id="job-flat" data-job-flat="${j.id}" placeholder="0.00" style="width:90px"
                  value="${esc(Store.jobIsFlat(j) ? Number(j.flatPrice) : "")}"></td>
-            <td class="num t-sub">${Store.jobIsFlat(j) ? "what they owe" : ""}</td><td></td>
+            <td class="num t-sub">${Store.jobIsFlat(j) ? "the agreed price" : ""}</td><td></td>
           </tr>
+          ${Store.jobIsFlat(j) ? `<tr data-flat-total>
+            <td colspan="3" class="t-strong" style="text-align:right">Job total
+              <div class="t-sub" style="font-weight:400;font-size:11px">flat ${esc(money(j.flatPrice))}${
+                partsTotal ? " + priced lines " + esc(money(partsTotal)) : ""}</div></td>
+            <td class="num t-strong">${esc(money(Store.jobTotal(j)))}</td><td></td>
+          </tr>` : ""}
           <tr>
             <td colspan="2" class="t-sub" style="text-align:right">
               What the parts cost <em>you</em> <span class="t-sub">(optional)</span></td>
             <td class="num"><input class="input" id="mat-cost" type="text" inputmode="decimal"
                  value="${j.materialCost ? esc(j.materialCost) : ""}" placeholder="0.00" style="width:90px"></td>
             <td class="num t-sub">${j.materialCost
-              ? "leaves " + esc(money(partsTotal + laborTotal - j.materialCost))
+              ? "leaves " + esc(money(Store.jobTotal(j) - j.materialCost))
               : "for Time &amp; Money"}</td>
             <td class="num"><button class="btn sm" data-save-matcost="${j.id}">✓</button></td>
           </tr>
+          ${(() => {
+            /* R8e: Materials knows what the parts cost him and the parts-cost
+               box was left empty. Ask; never fill it in for him. "No" is
+               remembered against this total, so a changed list asks again. */
+            const mat = cents(Store.materialsCost(j));
+            if (j.materialCost || !(mat > 0) || j.matCostNoAt === mat) return "";
+            return `<tr data-matcost-ask><td colspan="5" style="text-align:right">
+              <span class="t-sub">Materials total ${esc(money(mat))} — use it as the parts cost?</span>
+              <button class="btn sm" data-matcost-yes="${j.id}">Yes</button>
+              <button class="btn sm ghost" data-matcost-no="${j.id}">No</button></td></tr>`;
+          })()}
           ${j.quotedTotal != null ? (() => {
             const est = j.estimateId ? Store.estimate(j.estimateId) : null;
-            const diff = (partsTotal + laborTotal) - j.quotedTotal;
+            /* Against what the job actually bills. Lines alone on a flat job
+               left out the flat price and read "Under quote −$2,070" on a
+               job billed $730 over it (R8d). */
+            const diff = Store.jobTotal(j) - j.quotedTotal;
             const over = diff > 0.005, under = diff < -0.005;
             return `<tr>
               <td colspan="3" class="t-sub" style="text-align:right">
@@ -8508,8 +8594,8 @@ function openJob(id){
               <td class="num t-sub">${esc(money(j.quotedTotal))}</td><td></td>
             </tr>
             ${over || under ? `<tr>
-              <td colspan="3" class="t-sub" style="text-align:right">${over?"Over quote":"Under quote"}</td>
-              <td class="num t-strong" style="color:${over?"var(--red)":"var(--green)"}">${over?"+":"−"}${esc(money(Math.abs(diff)))}</td><td></td>
+              <td colspan="3" class="t-sub" style="text-align:right">${over?"More than quoted by":"Less than quoted by"}</td>
+              <td class="num t-strong" data-quote-diff style="color:${over?"var(--red)":"var(--green)"}">${esc(money(Math.abs(diff)))}</td><td></td>
             </tr>` : ""}`;
           })() : ""}
         </tbody>
@@ -8570,6 +8656,18 @@ function openJob(id){
         <div class="card" style="margin-bottom:12px">
           <div class="money-row"><span class="mr-label">Job total</span>
             <span class="mr-val">${esc(money(total))}</span></div>
+          ${(() => {
+            /* R8d: Received $4,030 against a $3,530 job with no word why.
+               The balance is worked against the invoice, so show that. */
+            const inv = Store.invoiceTotal(j), kids = Store.billChildren(j);
+            if (Math.abs(inv - total) < 0.005) return "";
+            const parts = [];
+            if (kids.length) parts.push(`${kids.length} other job${kids.length===1?"":"s"} ${esc(money(Store.billedTotal(j) - total))}`);
+            if (Store.taxOn(j)) parts.push(`GST ${esc(money(Store.taxOn(j)))}`);
+            return `<div class="money-row" data-pay-invtotal><span class="mr-label">Invoice total
+              <span class="t-sub">· this job + ${parts.join(" + ")}</span></span>
+              <span class="mr-val">${esc(money(inv))}</span></div>`;
+          })()}
           <div class="money-row"><span class="mr-label">Received</span>
             <span class="mr-val">${esc(money(pay.amountPaid||0))}</span></div>
           <div class="money-row" style="border-bottom:0">
@@ -8610,7 +8708,7 @@ function openJob(id){
             </select></div>
           <div class="field"><label>Amount received</label>
             <input class="input" id="pay-amount" type="text" inputmode="decimal" value="${esc(pay.amountPaid||0)}">
-            <div class="hint">Leave at 0 and mark Paid to record payment in full.</div></div>
+            <div class="hint">${Number(pay.amountPaid) > 0 ? "What has come in so far." : "If you mark it Paid with 0 here, it records the full amount."}</div></div>
           <div class="field"><label>Method</label>
             <select class="input" id="pay-method">
               ${PAY_METHODS.map(m=>`<option value="${esc(m)}"${m===pay.method?" selected":""}>${esc(m||"—")}</option>`).join("")}
@@ -13001,6 +13099,10 @@ document.addEventListener("click", e => {
     return;
   }
 
+  if (hit("[data-pastdue-head]")){
+    App.filters = Object.assign({}, App.filters, { when:"pastdue", status:"", techId:"", type:"" });
+    return go("jobs");
+  }
   const invGo = hit("[data-inv-go]");
   if (invGo){ App.invTab = invGo.dataset.invGo; return go("invoices"); }
 
@@ -13178,6 +13280,25 @@ document.addEventListener("click", e => {
     const [k,id,mid] = mDel.dataset.matDel.split(":");
     Store.removeMaterial(k, id, mid);
     return refreshMaterials(k, id);
+  }
+
+  /* R8e: the parts-cost question in Parts & labor. Only on his tap; the
+     figure is read again at the moment he says yes, so it is this job's own
+     Materials total as it stands, never a number from when the row was drawn. */
+  const mcYes = hit("[data-matcost-yes]"), mcNo = hit("[data-matcost-no]");
+  if (mcYes || mcNo){
+    const j = Store.job((mcYes || mcNo).dataset[mcYes ? "matcostYes" : "matcostNo"]);
+    if (!j) return;
+    const mat = cents(Store.materialsCost(j));
+    if (mcYes){
+      j.materialCost = mat;
+      Store.addLog(j, `Parts cost set to ${money(mat)} from the Materials list`);
+    } else {
+      j.matCostNoAt = mat;
+      Store.addLog(j, `Kept parts cost empty — Materials total was ${money(mat)}`);
+    }
+    Store.save(); openJob(j.id);
+    return mcYes ? toast("Parts cost set to " + money(mat), "ok") : undefined;
   }
 
   const mUse = hit("[data-mat-usecost]");
