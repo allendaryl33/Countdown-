@@ -2484,16 +2484,60 @@ const Cloud = {
      Not reusing one token for the set is the point: what she signed has to
      be one specific scope at one specific price, frozen, the same as it has
      always been. */
+  mint(){
+    const bytes = new Uint8Array(16);
+    (window.crypto || window.msCrypto).getRandomValues(bytes);
+    return Array.from(bytes).map(b => b.toString(16).padStart(2, "0")).join("");
+  },
+
+  /* A waiver to sign by link rides on the estimate signing table: same
+     token, same three functions, same "one signature each" rule in
+     sign_estimate — so nothing has to be run in Supabase for it. Its row's
+     estimate_id is "wv:" + the waiver's own id, which no estimate id can
+     ever be, and the page knows it is a waiver from payload.kind. */
+  async publishWaiverLinks(kind, rec, asks, days, withEstimate){
+    await this.ensureToken();
+    const st = Store.data.settings;
+    const c = kind === "job" ? (Store.customer(rec.customerId) || {}) : Store.estContact(rec);
+    const out = asks.map(ask => ({ ask, token: this.mint() }));
+    const rows = out.map(({ ask, token }) => ({
+      token, owner: this.uid, estimate_id: "wv:" + ask.id,
+      expires_at: new Date(Date.now() + days * 86400000).toISOString(),
+      payload: {
+        kind: "waiver", title: ask.title, category: ask.category,
+        body: ask.body, acks: ask.acks, fillIns: ask.fillIns || "",
+        customer: c.name || "", address: [c.address, c.city].filter(Boolean).join(", "),
+        ref: kind === "job" ? "PO " + rec.no : "EST-" + rec.no,
+        date: ask.contextSnapshot.date,
+        company: {
+          name: st.company, phone: st.phone ? fmtPhone(st.phone) : "",
+          email: st.email || "", website: st.website || "", address: st.address || ""
+        }
+      }
+    }));
+    if (!rows.length) return [];
+    await this.call("/rest/v1/estimate_links", {
+      method:"POST", headers:{ "Prefer":"return=minimal" },
+      body: rows.length === 1 ? rows[0] : rows
+    });
+    out.forEach(({ ask, token }) => {
+      ask.tokens = (ask.tokens || []).concat([token]);
+      if (withEstimate) ask.withEstimate = true;
+    });
+    Store.save();
+    return out;
+  },
+
   async publishSignLinks(e){
     await this.ensureToken();
     const st = Store.data.settings;
     const c = Store.estContact(e);
     const days = Math.max(7, Number(e.validDays) || 30);
-    const mint = () => {
-      const bytes = new Uint8Array(16);
-      (window.crypto || window.msCrypto).getRandomValues(bytes);
-      return Array.from(bytes).map(b => b.toString(16).padStart(2, "0")).join("");
-    };
+    const mint = () => this.mint();
+    /* Waivers attached to the estimate go up first, so the estimate's page
+       can lead her on to them once she has approved. Only unsigned ones. */
+    const wv = await this.publishWaiverLinks("estimate", e,
+      (e.waiverAsks || []).filter(a => !a.signedId), days, true);
 
     const live = Store.estLiveOptions(e);
     const picks = (live.length ? live : [null]).map(o => ({ opt: o, token: mint() }));
@@ -2528,6 +2572,7 @@ const Cloud = {
           option: pk.opt ? Store.estOptLabel(e, pk.opt) : "",
           options: many ? set : null,
           addOns: (e.addOns || []).length ? e.addOns.map(a => ({ desc: a.desc, price: Number(a.price) || 0 })) : undefined,
+          waivers: wv.length ? wv.map(x => ({ token: x.token, title: x.ask.title })) : undefined,
           company: {
             name: st.company, phone: st.phone ? fmtPhone(st.phone) : "",
             email: st.email || "", website: st.website || "", address: st.address || ""
@@ -2574,9 +2619,14 @@ const Cloud = {
       this.signLinks = await this.fetchSignLinks();
       this.linkError = "";
       // Anything signed since last time becomes a real approval on the estimate.
-      let landed = 0;
+      let landed = 0, waivers = 0;
       this.signLinks.forEach(l => {
         if (!l.signed_at || !l.signature) return;
+        if (/^wv:/.test(l.estimate_id || "")){
+          const found = Store.findWaiverAsk(l.estimate_id.slice(3));
+          if (found && Store.landWaiverAsk(found, l)) waivers++;
+          return;
+        }
         const e = Store.estimate(l.estimate_id);
         if (!e || e.approval) return;
         /* Which option that token was for. Matched here rather than trusted
@@ -2590,6 +2640,11 @@ const Cloud = {
         });
         landed++;
       });
+      if (waivers){
+        this.markDirty();
+        toast(waivers === 1 ? "A waiver came back signed" : waivers + " waivers came back signed", "ok");
+        renderQuiet();
+      }
       if (landed){
         this.markDirty();
         toast(landed === 1
@@ -3357,6 +3412,8 @@ const Store = {
         ` \u00b7 quoted ${money(total)}` }]
     };
     this.data.jobs.push(job);
+    // a waiver she signed with the estimate is the job's from now on
+    this.data.signedWaivers.forEach(w => { if (w.estimateId === e.id && !w.jobId) w.jobId = job.id; });
 
     /* Quoted as a change of scope: put it on the original invoice. It can
        legitimately be too late - that invoice may already be with the
@@ -4608,7 +4665,8 @@ const Store = {
     return keys.map(k => this.templateByKey(k)).filter(Boolean);
   },
   missingFor(job){
-    const have = new Set(this.signedForJob(job.id).map(w => w.templateKey));
+    const have = new Set(this.signedForJob(job.id).map(w => w.templateKey)
+      .concat(this.waiverAsksForJob(job).filter(x => (x.ask.tokens || []).length).map(x => x.ask.templateKey)));
     return this.recommendedFor(job).filter(t => !have.has(t.key));
   },
 
@@ -4638,6 +4696,96 @@ const Store = {
     }
     this.save();
     return rec;
+  },
+  /* ---- Waivers signed from a link (R7-b) ----------------------------
+     Signing on site stays the default (his rule since Nov 5); this is the
+     option. A waiver going out by link is frozen the moment he makes it —
+     merged text, ticks, his fill-ins — exactly as signWaiver freezes one
+     signed in person, so editing the template afterwards changes nothing
+     she is reading. It lives on the job or estimate it was made from until
+     it comes back signed, and then becomes an ordinary signed waiver. */
+  waiverContextFor(kind, rec){
+    if (kind === "job") return this.waiverContext(rec);
+    const st = this.data.settings, c = this.estContact(rec);
+    return {
+      company: st.company, company_phone: st.phone, company_email: st.email || "",
+      customer_name: c.name || "",
+      service_address: [c.address, c.city].filter(Boolean).join(", "),
+      job_number: "EST-" + rec.no, job_type: rec.type || "",
+      job_description: rec.description || "", tech_name: "",
+      date: fmtDateLong(todayStr())
+    };
+  },
+  askWaiver(kind, rec, tpl, fillIns){
+    const ctx = this.waiverContextFor(kind, rec);
+    const a = {
+      id: uid("wa"), templateId: tpl.id, templateKey: tpl.key || null,
+      title: tpl.title, category: tpl.category,
+      body: tpl.body.map(pp => this.applyMerge(pp, ctx)),
+      acks: tpl.acks.map(x => this.applyMerge(x, ctx)),
+      fillIns: fillIns || "", contextSnapshot: ctx,
+      createdAt: Date.now(), tokens: [], withEstimate: false, sentAt: null, signedId: null
+    };
+    rec.waiverAsks = (rec.waiverAsks || []).concat([a]);
+    const line = `Waiver to sign by link: ${tpl.title}`;
+    if (kind === "job") this.addLog(rec, line); else this.addEstLog(rec, line);
+    this.save();
+    return a;
+  },
+  /* Only before any link exists. Once one does, she may be reading it, and
+     taking it off his screen would hide a signature that can still arrive. */
+  removeWaiverAsk(kind, rec, id){
+    const a = (rec.waiverAsks || []).find(x => x.id === id);
+    if (!a || (a.tokens || []).length) return false;
+    rec.waiverAsks = rec.waiverAsks.filter(x => x.id !== id);
+    this.save();
+    return true;
+  },
+  findWaiverAsk(id){
+    for (const kind of ["job", "estimate"]){
+      for (const rec of (kind === "job" ? this.data.jobs : this.data.estimates)){
+        const ask = (rec.waiverAsks || []).find(a => a.id === id);
+        if (ask) return { kind, rec, ask };
+      }
+    }
+    return null;
+  },
+  /* A job made from an estimate shows the estimate's waivers too: the one
+     she signed with the estimate belongs to the work. */
+  waiverAsksForJob(j){
+    const e = j.estimateId ? this.estimate(j.estimateId) : null;
+    return (j.waiverAsks || []).map(ask => ({ kind:"job", rec:j, ask }))
+      .concat(e ? (e.waiverAsks || []).map(ask => ({ kind:"estimate", rec:e, ask })) : []);
+  },
+  signedForEstimate(id){ return this.data.signedWaivers.filter(w => w.estimateId === id); },
+  /* Her signature came back. Built from the frozen copy she read, never the
+     template as it stands today. Once only: a second signed row for the
+     same waiver changes nothing. */
+  landWaiverAsk(found, row){
+    const { kind, rec, ask } = found;
+    if (ask.signedId) return null;
+    const jobId = kind === "job" ? rec.id : (rec.jobId || null);
+    const w = {
+      id: uid("sw"), no: this.nextWaiverNo(),
+      templateId: ask.templateId, templateKey: ask.templateKey, title: ask.title,
+      category: ask.category, jobId,
+      estimateId: kind === "estimate" ? rec.id : null,
+      customerId: rec.customerId || null,
+      body: ask.body.slice(), acks: ask.acks.slice(), fillIns: ask.fillIns,
+      signerName: row.signer_name, signerRole: row.signer_role || "",
+      signature: row.signature, techId: null,
+      contextSnapshot: ask.contextSnapshot,
+      signedAt: Date.parse(row.signed_at) || Date.now(),
+      how: "Signed from the link, on their own device"
+    };
+    this.data.signedWaivers.push(w);
+    ask.signedId = w.id;
+    const line = `Waiver signed from the link: ${ask.title} (by ${row.signer_name})`;
+    if (kind === "job") this.addLog(rec, line); else this.addEstLog(rec, line);
+    const job = jobId && kind === "estimate" ? this.job(jobId) : null;
+    if (job) this.addLog(job, line);
+    this.save();
+    return w;
   },
   deleteSignedWaiver(id){
     this.data.signedWaivers = this.data.signedWaivers.filter(w => w.id !== id);
@@ -8493,7 +8641,20 @@ function openJob(id){
               <td class="num" style="width:60px">${w.signature?`<span class="badge s-complete"><span class="dot"></span>signed</span>`:""}</td>
             </tr>`).join("")}</tbody>
           </table></div>` : `<p class="t-sub" style="margin-top:0">Nothing signed on this job yet.</p>`}
-          <button class="btn sm" data-add-waiver="${j.id}">✍ Add a waiver</button>`;
+          ${(() => {
+            const waiting = Store.waiverAsksForJob(j).filter(x => !x.ask.signedId);
+            return waiting.length ? `<div class="card" style="margin-bottom:10px" data-waiver-asks><table><tbody>
+              ${waiting.map(x => `<tr><td><div class="t-strong">${esc(x.ask.title)}</div>
+                <div class="t-sub">${waiverAskStatus(x)}</div></td>
+                <td class="num" style="white-space:nowrap"><button class="btn sm" data-wv-link="${x.ask.id}">${
+                  (x.ask.tokens || []).length ? "Send the link again" : "Make the link"}</button></td></tr>`).join("")}
+            </tbody></table></div>` : "";
+          })()}
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn sm" data-add-waiver="${j.id}">✍ Add a waiver</button>
+            <button class="btn sm" data-wv-pick="job:${j.id}">🔗 Send one to sign ahead</button>
+          </div>
+          <div class="t-sub" style="margin-top:6px">Signing on site is the usual way. Sending one ahead is there for when it helps.</div>`;
       })()}
 
       <div class="section-title" style="margin-top:22px">Activity</div>
@@ -9020,6 +9181,27 @@ function openEstimate(id){
           If one is needed on the day, "They want it" on the job turns it into a change of scope she signs then.</div>
       </div></div>
 
+      <div class="section-title" style="margin-top:22px">Waivers to sign with it
+        <span class="t-sub" style="text-transform:none;letter-spacing:0">— optional; after she approves, the same page has her sign these</span></div>
+      <div class="card" data-est-waivers="${e.id}"><div class="card-body" style="padding:10px 14px">
+        ${(() => {
+          const signed = Store.signedForEstimate(e.id);
+          const asks = (e.waiverAsks || []).filter(a => !a.signedId).map(ask => ({ kind:"estimate", rec:e, ask }));
+          const rows = signed.map(w => `<div class="addon-row" data-signed="${w.id}" style="cursor:pointer">
+              <span style="flex:1"><strong>${esc(w.title)}</strong>
+              <span class="t-sub"> · signed by ${esc(w.signerName)}, ${esc(fmtStamp(w.signedAt))}</span></span></div>`)
+            .concat(asks.map(x => `<div class="addon-row">
+              <span style="flex:1"><strong>${esc(x.ask.title)}</strong><span class="t-sub"> · ${waiverAskStatus(x)}</span></span>
+              ${(x.ask.tokens || []).length ? "" : `<button class="btn sm ghost" data-wv-drop="${e.id}:${x.ask.id}" title="Take it off">×</button>`}
+              <button class="btn sm" data-wv-link="${x.ask.id}">Send on its own</button></div>`));
+          return rows.length ? rows.join("") : `<div class="t-sub">None. Most estimates won't need one.</div>`;
+        })()}
+        <div style="margin-top:8px"><button class="btn sm" data-wv-pick="estimate:${e.id}">＋ Add a waiver to sign with it</button></div>
+        ${(e.waiverAsks || []).some(a => !(a.tokens || []).length) && e.status !== "draft"
+          ? `<div class="t-sub" style="margin-top:6px;color:#9c5712">This estimate has already gone out, so a waiver added now isn't in
+              that link. Send the estimate's link again, or use "Send on its own".</div>` : ""}
+      </div></div>
+
       <div class="section-title" style="margin-top:22px">Activity</div>
       <div class="field" style="display:flex;gap:8px;margin-bottom:14px">
         <input class="input" id="est-note" placeholder="Add a note — who you spoke to, what they're weighing, when to follow up…">
@@ -9307,12 +9489,17 @@ function doConvert(id){
 }
 
 /* ---------- Waivers: pick, sign, view, build ---------- */
-function openWaiverPicker(jobId){
-  const job = jobId ? Store.job(jobId) : null;
-  const rec = job ? Store.recommendedFor(job) : [];
+/* send = { kind, id }: picking a waiver to go out by link instead of
+   signing it here. Same list, same recommendations. */
+function openWaiverPicker(jobId, send){
+  const est = send && send.kind === "estimate" ? Store.estimate(send.id) : null;
+  const job = jobId ? Store.job(jobId) : (send && send.kind === "job" ? Store.job(send.id) : null);
+  const forType = job || est;
+  const rec = forType ? Store.recommendedFor(forType) : [];
   const recIds = new Set(rec.map(t => t.id));
   const rest = Store.activeTemplates().filter(t => !recIds.has(t.id));
-  const already = job ? new Set(Store.signedForJob(job.id).map(w => w.templateKey)) : new Set();
+  const already = new Set((job ? Store.signedForJob(job.id) : est ? Store.signedForEstimate(est.id) : [])
+    .map(w => w.templateKey));
 
   const card = (t, flagged) => `
     <div class="opt-card" data-pick-template="${t.id}" style="margin-bottom:8px">
@@ -9323,12 +9510,13 @@ function openWaiverPicker(jobId){
 
   openModal(`
     <div class="modal-head">
-      <div>${job?`<div class="t-sub">PO ${job.no} · ${esc(custName(job.customerId))}</div>`:""}
-        <h2>Which waiver?</h2></div>
+      <div>${job?`<div class="t-sub">PO ${job.no} · ${esc(custName(job.customerId))}</div>`
+        : est ? `<div class="t-sub">EST-${est.no} · ${esc(Store.estContact(est).name)}</div>` : ""}
+        <h2>${send ? "Which waiver should they sign?" : "Which waiver?"}</h2></div>
       <div class="spacer"></div><button class="x" data-close>×</button>
     </div>
     <div class="modal-body">
-      ${rec.length ? `<div class="section-title" style="margin-top:0">Usually signed for ${esc(job.type)}</div>
+      ${rec.length ? `<div class="section-title" style="margin-top:0">Usually signed for ${esc(forType.type)}</div>
         ${rec.map(t => card(t, true)).join("")}` : ""}
       <div class="section-title">${rec.length?"Everything else":"All waivers"}</div>
       ${rest.map(t => card(t, false)).join("")}
@@ -9337,7 +9525,109 @@ function openWaiverPicker(jobId){
     { wide:true, noFocus:true });
 
   $$("[data-pick-template]").forEach(el => el.addEventListener("click", () =>
-    openWaiverSign(el.dataset.pickTemplate, jobId)));
+    send ? openWaiverSend(el.dataset.pickTemplate, send.kind, send.id)
+         : openWaiverSign(el.dataset.pickTemplate, jobId)));
+}
+
+/* What she will read, before it goes. Fill-ins are typed here because she
+   can't change them on her phone, and once it is made the text is fixed. */
+function openWaiverSend(tplId, kind, id){
+  const tpl = Store.waiverTemplate(tplId);
+  const rec = kind === "job" ? Store.job(id) : Store.estimate(id);
+  if (!tpl || !rec) return;
+  const ctx = Store.waiverContextFor(kind, rec);
+  const body = tpl.body.map(pp => Store.applyMerge(pp, ctx));
+  const acks = tpl.acks.map(a => Store.applyMerge(a, ctx));
+  const needsFill = body.some(pp => pp.includes("____"));
+  const who = kind === "job" ? custName(rec.customerId) : Store.estContact(rec).name;
+  openModal(`
+    <div class="modal-head">
+      <div><div class="t-sub">${kind === "job" ? "PO " + esc(rec.no) : "EST-" + esc(rec.no)} · ${esc(who)}</div>
+        <h2>${esc(tpl.title)}</h2></div>
+      <div class="spacer"></div><button class="x" data-close>×</button>
+    </div>
+    <div class="modal-body">
+      <p class="t-sub" style="margin-top:0">${kind === "job"
+        ? "They get a link, read this on their own phone, tick each line and sign. It comes back here by itself."
+        : "It goes out with the estimate's signing link. Once she approves the estimate, the same page has her sign this next."}
+        This exact text is what they sign — changing the template later won't change it.</p>
+      <div class="waiver-body" style="border:1px solid var(--line);border-radius:7px;padding:14px 16px;background:#fafcfd;max-height:260px;overflow:auto">
+        ${body.map(pp => `<p>${esc(pp)}</p>`).join("")}
+      </div>
+      ${needsFill ? `<div class="field" style="margin-top:14px">
+        <label>Fill in the blanks *</label>
+        <textarea class="input" id="wv-fill" placeholder="What goes on the blank lines above — the condition, the material, the recommendation."></textarea>
+        <div class="hint">They can't change this on their phone, so it has to be filled in before it goes.</div>
+        <div class="err" id="wv-fill-err" style="display:none">Fill in the blanks first.</div>
+      </div>` : ""}
+      <div class="section-title">They tick each of these</div>
+      <ul class="ack-list">${acks.map(a => `<li><span class="t-sub">☐</span><label>${esc(a)}</label></li>`).join("")}</ul>
+    </div>
+    <div class="modal-foot">
+      <div class="spacer"></div>
+      <button class="btn" data-close>Cancel</button>
+      <button class="btn primary" data-waiver-ask="${tpl.id}:${kind}:${rec.id}">${kind === "job" ? "Make the link" : "Send with the estimate"}</button>
+    </div>`, { wide:true, noFocus:true });
+}
+
+/* The link for one waiver, and the message that carries it. Making the link
+   is not sending it: nothing says "sent" until he answers Did it go? */
+let WvSend = null;
+async function sendWaiverLink(askId){
+  const found = Store.findWaiverAsk(askId);
+  if (!found) return;
+  const { kind, rec, ask } = found;
+  if (ask.signedId) return toast("That one is already signed", "ok");
+  if (!Cloud.configured() || !Cloud.cfg.refreshToken)
+    return toast("Not connected, so there's no way to make a link. Sign it on site instead.", "warn");
+  let token;
+  try {
+    const out = await Cloud.publishWaiverLinks(kind, rec, [ask], 30, false);
+    token = out[0].token;
+  } catch(err){
+    return toast(err.offline ? "No connection — try again when you've got a bar." : (err.message || "It didn't go up."), "warn");
+  }
+  const c = kind === "job" ? (Store.customer(rec.customerId) || {}) : Store.estContact(rec);
+  const first = String(c.name || "").trim().split(/\s+/)[0] || "there";
+  const url = signLinkUrl(token);
+  const note = `Hi ${first} — before the ${Store.workPhrase(rec.type, rec.service)} there's a short ` +
+    `waiver to read and sign, so it's done before I get there: ${url}`;
+  WvSend = { askId, how: null };
+  openModal(`
+    <div class="modal-head">
+      <div><div class="t-sub">${esc(ask.title)}</div><h2>Send them the waiver</h2></div>
+      <div class="spacer"></div><button class="x" data-close>&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="field"><label>The message</label>
+        <textarea class="msg-prev" id="wv-note" style="min-height:120px">${esc(note)}</textarea></div>
+      <div id="wv-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+        ${c.phone ? `<a class="btn primary" id="wv-sms" href="#" data-wv-sent="Texted">💬 Text ${esc(fmtPhone(c.phone))}</a>` : ""}
+        ${c.email ? `<a class="btn" id="wv-mail" href="#" data-wv-sent="Emailed">✉ Email ${esc(c.email)}</a>` : ""}
+        <button class="btn" data-wv-sent="Copied" data-wv-copy="1">📋 Copy the message</button>
+      </div>
+      <p class="t-sub" style="margin:14px 0 0;max-width:62ch">The link opens this one waiver and
+        nothing else. It expires in 30 days. If it isn't signed by the day, sign it on site as usual.</p>
+    </div>
+    <div class="modal-foot"><div class="spacer"></div><button class="btn" data-close>Close</button></div>`,
+    { wide:true, noFocus:true });
+  const ta = $("#wv-note");
+  const sync = () => {
+    const sms = $("#wv-sms"), mail = $("#wv-mail");
+    if (sms) sms.href = `sms:${String(c.phone).replace(/[^\d+]/g,"")}?&body=${encodeURIComponent(ta.value)}`;
+    setMailLink(mail, c.email, Store.data.settings.company + " — waiver to sign", ta.value);
+  };
+  ta.addEventListener("input", sync); sync();
+}
+function waiverAskStatus(x){
+  const a = x.ask;
+  if (a.signedId){ const w = Store.signedWaiver(a.signedId);
+    return w ? `signed by ${esc(w.signerName)} · ${esc(fmtStamp(w.signedAt))}` : "signed"; }
+  if (a.sentAt) return `sent ${esc(fmtDate(ymd(new Date(a.sentAt))))} — waiting for a signature`;
+  if (a.withEstimate) return x.rec.linkSentAt
+    ? `out with the estimate's link — waiting for a signature` : `in the estimate's link — not confirmed sent`;
+  if ((a.tokens || []).length) return "link made — not confirmed sent";
+  return x.kind === "estimate" ? "goes out with the estimate's signing link" : "not sent yet";
 }
 
 function openWaiverSign(tplId, jobId){
@@ -9576,7 +9866,9 @@ function openSignedWaiver(id){
             <dd><span class="linkish" data-customer="${w.customerId}">${esc(custName(w.customerId))}</span></dd></div>`:""}
         </div>
         <div>
-          <div class="dl"><dt>Job</dt><dd>${job?`<span class="linkish" data-job="${job.id}">PO ${job.no} · ${esc(job.type)}</span>`:"—"}</dd></div>
+          <div class="dl"><dt>Job</dt><dd>${job?`<span class="linkish" data-job="${job.id}">PO ${job.no} · ${esc(job.type)}</span>`
+            : w.estimateId && Store.estimate(w.estimateId) ? `<span class="linkish" data-estimate="${w.estimateId}">EST-${esc(Store.estimate(w.estimateId).no)}</span> <span class="t-sub">— no job yet</span>` : "—"}</dd></div>
+          ${w.how ? `<div class="dl"><dt>How</dt><dd>${esc(w.how)}</dd></div>` : ""}
           <div class="dl"><dt>Service address</dt><dd>${esc(w.contextSnapshot.service_address)||"—"}</dd></div>
         </div>
       </div>
@@ -11891,6 +12183,10 @@ async function sendForSignature(id){
       `${money(gst ? Store.estimateGross(e) : Store.estimateTotal(e))}` +
       `${gst ? ` (incl. ${Store.taxLabel()})` : ""}. ` +
       `Have a look and approve it here when you're happy: ${url}`;
+  // said up front, so the waiver after the approval isn't a surprise
+  const wvN = (e.waiverAsks || []).filter(a => !a.signedId).length;
+  const noteAll = note + (wvN ? `\n\nAfter you approve, the same page has ${wvN === 1
+    ? "a short waiver" : wvN + " short waivers"} to sign for this kind of work.` : "");
 
   // Making the link is not sending it. Nothing is recorded until he actually
   // taps Text, Email or Copy — otherwise backing out of this screen leaves an
@@ -11909,7 +12205,7 @@ async function sendForSignature(id){
         lands back here on its own — you don't have to chase it.
       </p>
       <div class="field"><label>The message</label>
-        <textarea class="msg-prev" id="lk-note" style="min-height:140px">${esc(note)}</textarea></div>
+        <textarea class="msg-prev" id="lk-note" style="min-height:140px">${esc(noteAll)}</textarea></div>
       <div id="lk-row">${LinkAsk && LinkAsk.eid === e.id ? `
       <div class="section-title" style="margin-top:14px">Did it go?</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
@@ -13134,6 +13430,71 @@ document.addEventListener("click", e => {
     if (navigator.clipboard && navigator.clipboard.writeText)
       navigator.clipboard.writeText(url).then(done, () => prompt("Copy this link:", url));
     else prompt("Copy this link:", url);
+    return;
+  }
+
+  const wvPick = hit("[data-wv-pick]");
+  if (wvPick){ const [k, id] = wvPick.dataset.wvPick.split(":"); return openWaiverPicker(null, { kind: k, id }); }
+
+  const wvAsk = hit("[data-waiver-ask]");
+  if (wvAsk){
+    const [tplId, k, id] = wvAsk.dataset.waiverAsk.split(":");
+    const tpl = Store.waiverTemplate(tplId);
+    const rec = k === "job" ? Store.job(id) : Store.estimate(id);
+    if (!tpl || !rec) return;
+    const fillBox = $("#wv-fill");
+    const fill = fillBox ? fillBox.value.trim() : "";
+    if (fillBox && !fill){ $("#wv-fill-err").style.display = "block"; fillBox.classList.add("invalid"); return; }
+    const a = Store.askWaiver(k, rec, tpl, fill);
+    if (k === "job") return sendWaiverLink(a.id);
+    closeModal(); render(); openEstimate(id);
+    toast(rec.status === "draft" ? "Added — it goes out with the estimate's signing link"
+      : "Added — send the estimate's link again, or send it on its own", "ok");
+    return;
+  }
+
+  const wvLink = hit("[data-wv-link]");
+  if (wvLink) return sendWaiverLink(wvLink.dataset.wvLink);
+
+  const wvDrop = hit("[data-wv-drop]");
+  if (wvDrop){
+    const [eid, aid] = wvDrop.dataset.wvDrop.split(":");
+    const e = Store.estimate(eid), a = e && (e.waiverAsks || []).find(x => x.id === aid);
+    if (!a) return;
+    if (!confirmed(`Take ${a.title} off this estimate?`, () => wvDrop.click(), { yes: "Take it off" })) return;
+    Store.removeWaiverAsk("estimate", e, aid); Store.addEstLog(e, `Waiver taken off: ${a.title}`); Store.save();
+    return openEstimate(eid);
+  }
+
+  const wvSent = hit("[data-wv-sent]");
+  if (wvSent && WvSend){
+    if (wvSent.dataset.wvCopy){
+      const txt = $("#wv-note").value;
+      if (navigator.clipboard && navigator.clipboard.writeText)
+        navigator.clipboard.writeText(txt).then(() => toast("Message copied", "ok"), () => prompt("Copy this:", txt));
+      else prompt("Copy this:", txt);
+    }
+    WvSend.how = wvSent.dataset.wvSent;
+    const row = $("#wv-row");
+    if (row) row.outerHTML = `<div id="wv-row"><div class="section-title" style="margin-top:14px">Did it go?</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+        <button class="btn primary" data-wv-went="yes">Yes, it went</button>
+        <button class="btn" data-wv-went="no">No — I backed out</button></div>
+      <p class="t-sub" style="margin:12px 0 0">The phone doesn't tell the app whether you pressed send.</p></div>`;
+    return;   // the anchor's own href still opens Messages or mail
+  }
+  const wvWent = hit("[data-wv-went]");
+  if (wvWent && WvSend){
+    const found = Store.findWaiverAsk(WvSend.askId);
+    const how = WvSend.how; WvSend = null;
+    if (found && wvWent.dataset.wvWent === "yes"){
+      found.ask.sentAt = Date.now();
+      const line = `${how} the waiver link: ${found.ask.title}`;
+      if (found.kind === "job") Store.addLog(found.rec, line); else Store.addEstLog(found.rec, line);
+      Store.save(); toast("Waiver link sent", "ok");
+    } else toast("Left as it was — nothing recorded", "ok");
+    closeModal(); render();
+    if (found) (found.kind === "job" ? openJob : openEstimate)(found.rec.id);
     return;
   }
 

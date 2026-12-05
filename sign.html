@@ -85,6 +85,13 @@ canvas{width:100%;height:100%;display:block;touch-action:none}
 .state h2{font-size:17px;text-transform:none;letter-spacing:0;color:var(--text);margin-bottom:6px}
 .ok{color:var(--green)}
 .sigshot{max-height:70px;margin:10px 0 0}
+.wbody p{margin:0 0 10px}
+.acks{list-style:none;padding:0;margin:0 0 14px}
+.acks li{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)}
+.acks input{width:22px;height:22px;flex:0 0 22px;margin:1px 0 0}
+.acks label{font-size:14.5px;font-weight:400;color:var(--text);margin:0}
+.next{border:1.5px solid var(--navy);border-radius:10px;padding:14px 16px;margin-top:18px;text-align:left}
+.next b{display:block;margin-bottom:4px}
 @media (prefers-color-scheme:dark){
   :root:not([data-theme="light"]){
     --bg:#0e1620;--card:#152233;--line:#25384f;--text:#e8eef5;--muted:#9db0c4;
@@ -151,6 +158,125 @@ function state(icon, title, body, cls){
   </div>`;
 }
 
+function goToken(token){
+  const q = new URLSearchParams(location.hash.slice(1));
+  q.set("t", token);
+  location.hash = q.toString();      // the hashchange listener reloads
+}
+
+/* Waivers that came with the estimate. Shown after she approves, and on an
+   estimate already approved, so a waiver left unsigned can still be done. */
+async function waiversNext(p){
+  const list = (p && p.waivers) || [];
+  if (!list.length) return "";
+  const open = [];
+  for (const w of list){
+    try { const d = await load(w.token); if (d && !d.signed) open.push(w); } catch(_){ open.push(w); }
+  }
+  if (!open.length) return "";
+  return `<div class="next"><b>One more thing: ${open.length === 1 ? "a short waiver" : open.length + " short waivers"}</b>
+    <div style="color:var(--muted);font-size:13.5px;margin-bottom:10px">For this kind of work we ask for
+      ${open.length === 1 ? "this" : "these"} to be signed before we start. It takes a minute.</div>
+    ${open.map(w => `<button class="btn primary" style="margin-top:6px" type="button" data-wv="${esc(w.token)}">Read and sign: ${esc(w.title)}</button>`).join("")}
+  </div>`;
+}
+function wireNext(){
+  $("#root").querySelectorAll("[data-wv]").forEach(n =>
+    n.addEventListener("click", () => goToken(n.dataset.wv)));
+}
+async function doneState(icon, title, body, p){
+  state(icon, title, body, "ok");
+  const more = await waiversNext(p);
+  if (more){ $("#root .state").insertAdjacentHTML("beforeend", more); wireNext(); }
+}
+
+/* ---- a waiver on its own ----
+   Read it, tick every line, sign. The text is the copy frozen when it was
+   sent; nothing here can change it. Signing goes through the same
+   function as an estimate and is refused a second time the same way. */
+function renderWaiver(d){
+  const p = d.payload || {};
+  const co = p.company || {};
+  if (d.signed){
+    state("\u2713", "Already signed",
+      `${esc(p.title || "This waiver")} was signed by ${esc(d.signer_name || "someone")}. Nothing more to do.`, "ok");
+    return;
+  }
+  document.title = "Sign: " + (p.title || "waiver");
+  $("#root").innerHTML = `
+    <div class="card">
+      <div class="head">
+        <div><h1>${esc(co.name || "Waiver")}</h1><div class="meta">${letterhead(co)}</div></div>
+        <div class="right"><b>Waiver</b>${esc(p.ref || "")}<br>${esc(p.date || "")}</div>
+      </div>
+      <h2>${esc(p.title || "")}</h2>
+      <div style="margin-bottom:14px">${esc(p.customer || "")}${p.address ? `<div class="meta">${esc(p.address)}</div>` : ""}</div>
+      <div class="wbody">${(p.body || []).map(pp => `<p>${esc(pp)}</p>`).join("")}</div>
+      ${p.fillIns ? `<h2 style="margin-top:14px">Details</h2><p class="desc">${esc(p.fillIns)}</p>` : ""}
+    </div>
+    <div class="card">
+      <h2>Please confirm each one</h2>
+      <ul class="acks">${(p.acks || []).map((a, i) => `<li><input type="checkbox" id="ack${i}" class="ack">
+        <label for="ack${i}">${esc(a)}</label></li>`).join("")}</ul>
+      <div class="err" id="ack-err">Every line needs a tick before you can sign.</div>
+      <div class="field" style="margin-top:12px">
+        <label for="nm">Your name</label>
+        <input id="nm" autocomplete="name" value="${esc(p.customer || "")}" placeholder="Full name">
+        <div class="err" id="nm-err">Please put your name in.</div>
+      </div>
+      <div class="field">
+        <label for="role">You are the</label>
+        <select id="role">
+          <option>Customer / homeowner</option><option>Property manager</option><option>Tenant</option>
+          <option>Caretaker</option><option>Authorized agent</option><option>Business owner</option>
+        </select>
+      </div>
+      <label>Sign below</label>
+      <div class="padwrap" id="padwrap">
+        <canvas id="pad"></canvas><div class="padline"></div>
+        <div class="padhint" id="hint">Draw your signature with a finger</div>
+      </div>
+      <div class="err" id="sig-err">Please sign before sending.</div>
+      <div style="margin:10px 0 16px"><button class="btn" id="clear" type="button">Clear</button></div>
+      <button class="btn primary" id="go" type="button">Sign the waiver</button>
+      <div class="err" id="go-err"></div>
+      <p class="note">Your name, your signature and the time are recorded with the text above, exactly as shown.</p>
+    </div>`;
+  initPad();
+  $("#clear").addEventListener("click", clearPad);
+  $("#go").addEventListener("click", submitWaiver);
+}
+
+async function submitWaiver(){
+  const boxes = Array.from(document.querySelectorAll(".ack"));
+  const ticked = boxes.every(b => b.checked);
+  const name = $("#nm").value.trim();
+  const sig = exportSig();
+  $("#ack-err").classList.toggle("on", !ticked);
+  $("#nm-err").classList.toggle("on", !name);
+  $("#nm").classList.toggle("bad", !name);
+  $("#sig-err").classList.toggle("on", !sig);
+  if (!ticked || !name || !sig) return;
+  const go = $("#go");
+  go.disabled = true; go.textContent = "Sending…";
+  $("#go-err").classList.remove("on");
+  try {
+    const r = await rpc("sign_estimate", { p_token: CUR, p_name: name, p_role: $("#role").value, p_signature: sig });
+    if (!r || !r.ok){
+      const why = (r && r.reason) || "";
+      throw new Error(/already been approved|already signed/.test(why) ? "This waiver has already been signed." : (why || "that didn't go through"));
+    }
+    state("\u2713", "Signed — thank you", "That's everything. See you on the day.", "ok");
+  } catch(err){
+    go.disabled = false; go.textContent = "Sign the waiver";
+    const e = $("#go-err");
+    e.textContent = /Failed to fetch|NetworkError|Load failed/i.test(err.message || "")
+      ? "No connection. Try again when you've got signal — nothing was lost."
+      : (err.message || "Something went wrong.");
+    e.classList.add("on");
+  }
+}
+
 function letterhead(c){
   return [c.phone, c.email, c.website, c.address].filter(Boolean)
     .map(x => `<div>${esc(x)}</div>`).join("");
@@ -181,9 +307,9 @@ async function signedOne(set){
 }
 
 function alreadyState(hit, co){
-  state("\u2713", "Already approved",
+  doneState("\u2713", "Already approved",
     `${esc(hit.o.label || "It")} was approved by ${esc((hit.d.signer_name) || "someone")}. ` +
-    `Nothing more to do \u2014 ${esc((co && co.name) || "we")} will be in touch.`, "ok");
+    `${esc((co && co.name) || "We")} will be in touch.`, hit.d.payload);
 }
 
 /* Add-ons: priced in writing, only done if needed, and only with her OK
@@ -273,9 +399,9 @@ function render(d){
   const co = p.company || {};
 
   if (d.signed){
-    state("✓", "Already approved",
-      `Signed by ${esc(d.signer_name || "someone")}. Nothing more to do — ` +
-      `${esc(co.name || "we")} will be in touch.`, "ok");
+    doneState("✓", "Already approved",
+      `Signed by ${esc(d.signer_name || "someone")}. ` +
+      `${esc(co.name || "We")} will be in touch.`, p);
     return;
   }
 
@@ -450,8 +576,8 @@ async function submit(){
       p_token: CUR, p_name: name, p_role: $("#role").value, p_signature: sig
     });
     if (!r || !r.ok) throw new Error((r && r.reason) || "that didn't go through");
-    state("✓", "Approved — thank you",
-      "We've got it. You'll hear from us to get a time booked in.", "ok");
+    await doneState("✓", "Approved — thank you",
+      "We've got it. You'll hear from us to get a time booked in.", (LOADED[CUR] || {}).payload);
   } catch(err){
     go.disabled = false; go.textContent = "Approve this estimate";
     const e = $("#go-err");
@@ -489,6 +615,10 @@ window.addEventListener("hashchange", () => location.reload());
       return;
     }
     CUR = TOKEN;
+    if ((d.payload || {}).kind === "waiver"){
+      rpc("mark_estimate_viewed", { p_token: TOKEN }).catch(() => {});
+      return renderWaiver(d);
+    }
     const set = (d.payload || {}).options || [];
     // Tell him it was opened. Never block the page on it.
     rpc("mark_estimate_viewed", { p_token: TOKEN }).catch(() => {});

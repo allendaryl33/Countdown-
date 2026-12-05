@@ -161,6 +161,18 @@ offers one tap (`clockOkAt` records that he said they are meant to differ), and
 `clockedNotBilled` names such jobs on the money screen. It never writes his
 hours for him. `tests/clockbill.js`.
 
+**A waiver can be signed from a link** (R7-b, Dec 5) — ahead of a job, or
+attached to an estimate so her signing page leads on to it after she
+approves. Signing on site stays his default (Nov 5); this is the option.
+It rides on `estimate_links` with `estimate_id = "wv:" + ask.id` and
+`payload.kind = "waiver"`, through the same three RPCs, so **no SQL was
+needed** and `sign_estimate`'s one-signature rule covers it. `askWaiver`
+freezes the merged text and fill-ins at creation (`rec.waiverAsks`);
+`landWaiverAsk` turns a signed row into an ordinary signed waiver from that
+frozen copy, once; `convertEstimate` moves one signed with the estimate onto
+the job. `sign.html` routes on `payload.kind` (`renderWaiver`). An unsent one
+can be taken off; one in a live link can't. `tests/waiverlink.js`.
+
 **His own Google Calendar shows on the board.** The `Cal` module reads it
 through the `personal-calendar` Edge Function; `Cal.knows(d)` gates everything,
 so a day that has not been read is never drawn as free, and `personalStrip`
