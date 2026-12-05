@@ -4762,6 +4762,24 @@ const Store = {
     this.save();
     return true;
   },
+  /* R8g: everything waiting on a signature, and open jobs without the
+     waiver their type usually gets — on the Waivers page, not only inside
+     each job where he'd have to go looking. Cancelled jobs and declined
+     estimates are left out: nobody is waiting on those. */
+  waiverAsksWaiting(){
+    const out = [];
+    this.data.jobs.filter(j => j.status !== "cancelled").forEach(rec =>
+      (rec.waiverAsks || []).forEach(ask => out.push({ kind:"job", rec, ask })));
+    this.data.estimates.filter(e => e.status !== "declined").forEach(rec =>
+      (rec.waiverAsks || []).forEach(ask => out.push({ kind:"estimate", rec, ask })));
+    return out.filter(x => !x.ask.signedId && (x.ask.tokens || []).length);
+  },
+  jobsMissingWaivers(){
+    return this.data.jobs.filter(isOpen)
+      .map(j => ({ j, missing: this.missingFor(j) }))
+      .filter(x => x.missing.length)
+      .sort((a,b) => (a.j.scheduledDate || "9999").localeCompare(b.j.scheduledDate || "9999"));
+  },
   findWaiverAsk(id){
     for (const kind of ["job", "estimate"]){
       for (const rec of (kind === "job" ? this.data.jobs : this.data.estimates)){
@@ -7328,16 +7346,19 @@ function viewLeads(){
       const d = done[l.id];
       const rec = d.how === "job" ? Store.job(d.recId) : d.how === "estimate" ? Store.estimate(d.recId) : null;
       return `<div class="stop lead-done">
-        <div class="stop-main" ${rec ? `data-${d.how === "job" ? "job" : "estimate"}="${rec.id}"` : 'style="cursor:default"'}>
+        <div class="stop-main" ${rec ? `data-${d.how === "job" ? "job" : "estimate"}="${rec.id}"` : `data-lead-view="${esc(l.id)}"`} style="cursor:pointer">
           <div class="stop-body">
             <div class="cust">${esc(l.name)}</div>
             <div class="addr">${rec
               ? (d.how === "job" ? `→ PO ${rec.no}` : `→ EST-${rec.no}`)
               : "not a job"}${l.address ? ` · ${esc(l.address)}` : ""}</div>
+            ${l.phone || l.what ? `<div class="what t-sub" data-lead-sum>${esc([l.phone ? fmtPhone(l.phone) : "",
+              l.what ? (l.what.length > 70 ? l.what.slice(0, 70) + "…" : l.what) : ""].filter(Boolean).join(" · "))}</div>` : ""}
           </div>
           <div class="stop-when"><div class="n">${esc(fmtStamp(d.at).split(" · ")[0])}</div></div>
         </div>
         <div class="stop-acts">
+          <button class="btn ghost sm" data-lead-view="${esc(l.id)}">What they sent</button>
           <button class="btn ghost sm" data-lead-back="${esc(l.id)}">Put back</button>
         </div>
       </div>`;
@@ -7349,6 +7370,32 @@ function viewLeads(){
     Booking stays yours: a lead tells you roughly when they're free, you pick
     the slot.
   </p>`;
+}
+
+/* R8m: a dealt-with lead could only be put back, and one marked "not a
+   job" opened nothing — no way to look again at what they asked for. */
+function openLeadView(id){
+  const l = Store.leads().find(x => x.id === id);
+  if (!l) return toast("That lead isn't on this device any more.", "warn");
+  const d = (Store.data.leadsDone || {})[l.id];
+  const rec = d ? (d.how === "job" ? Store.job(d.recId) : d.how === "estimate" ? Store.estimate(d.recId) : null) : null;
+  const row = (k, v) => v ? `<div class="dl"><dt>${esc(k)}</dt><dd>${v}</dd></div>` : "";
+  openModal(`<div class="modal-head"><div><div class="t-sub">Lead</div><h2>${esc(l.name)}</h2></div>
+      <div class="spacer"></div><button class="x" data-close>&times;</button></div>
+    <div class="modal-body" data-lead-detail>
+      ${row("Came in", l.at ? esc(fmtStamp(Date.parse(l.at) || null)) : "")}
+      ${row("What they asked for", l.what ? `<span style="white-space:pre-wrap">${esc(l.what)}</span>` : "")}
+      ${row("Service", esc(l.service || ""))}
+      ${row("Phone", l.phone ? `<a href="tel:${esc(String(l.phone).replace(/[^\d+]/g,""))}">${esc(fmtPhone(l.phone))}</a>` : "")}
+      ${row("Email", esc(l.email || ""))}
+      ${row("Address", esc(l.address || ""))}
+      ${row("Free", esc(l.timing || ""))}
+      ${row("What happened", d ? (rec ? `<span class="linkish" data-${d.how === "job" ? "job" : "estimate"}="${rec.id}">${d.how === "job" ? "PO " + esc(rec.no) : "EST-" + esc(rec.no)}</span>`
+        : "Marked not a job") + ` · ${esc(fmtStamp(d.at))}` : "Still waiting")}
+      ${l.photos.length ? `<div class="lead-shots" data-lead-shots="${esc(l.id)}">
+        ${l.photos.map((_, i) => `<div class="ls" data-i="${i}"></div>`).join("")}</div>` : ""}
+    </div>`);
+  if (l.photos.length) fillLeadShots();
 }
 
 /* ============================================================
@@ -7382,6 +7429,9 @@ function viewInvoices(){
   const thisMonth = paid.filter(j => j.payment.paidAt &&
       ymd(new Date(j.payment.paidAt)).slice(0,7) === month)
     .reduce((s,j) => s + (Number(j.payment.amountPaid) || 0), 0);
+  /* R8l: "$0.00, December so far" beside three paid invoices read as
+     nothing collected. Same rule as the month figure, over all time. */
+  const everPaid = paid.reduce((s,j) => s + (Number(j.payment.amountPaid) || 0), 0);
 
   /* Until he picks a tab, open on the one with something on it. Landing on
      an empty Out list while three finished jobs sit unbilled is a wasted tap. */
@@ -7501,7 +7551,7 @@ function viewInvoices(){
       <div class="foot">${toSend.length} finished job${toSend.length===1?"":"s"}</div></div>
     <div class="stat"><div class="label">Collected</div>
       <div class="value">${esc(money(thisMonth))}</div>
-      <div class="foot">${esc(fmtDate(todayStr(), { month:"long" }))} so far</div></div>
+      <div class="foot" data-collected-all>${esc(fmtDate(todayStr(), { month:"long" }))} so far · ${esc(money(everPaid))} all time</div></div>
   </div>
 
   <div class="toolbar">
@@ -7595,13 +7645,43 @@ function viewWaivers(){
   return `
   <div class="toolbar">
     ${btn("templates","Templates", Store.activeTemplates().length)}
+    ${btn("outstanding","Outstanding", Store.waiverAsksWaiting().length + Store.jobsMissingWaivers().length)}
     ${btn("signed","Signed", Store.data.signedWaivers.length)}
     <div style="flex:1"></div>
     ${tab==="templates"
       ? `<button class="btn sm accent" data-action="new-template">＋ Build a waiver</button>`
-      : `<button class="btn sm" data-action="export-waivers">⬇ Export signed as CSV</button>`}
+      : tab === "signed" ? `<button class="btn sm" data-action="export-waivers">⬇ Export signed as CSV</button>` : ""}
   </div>
-  ${tab === "templates" ? viewWaiverTemplates() : viewSignedWaivers()}`;
+  ${tab === "templates" ? viewWaiverTemplates() : tab === "outstanding" ? viewWaiversOutstanding() : viewSignedWaivers()}`;
+}
+
+function viewWaiversOutstanding(){
+  const waiting = Store.waiverAsksWaiting()
+    .sort((a,b) => (a.ask.sentAt || a.ask.createdAt || 0) - (b.ask.sentAt || b.ask.createdAt || 0));
+  const missing = Store.jobsMissingWaivers();
+  const who = x => x.kind === "job"
+    ? `<span class="linkish" data-job="${x.rec.id}">PO ${esc(x.rec.no)}</span> · ${esc(custName(x.rec.customerId))}`
+    : `<span class="linkish" data-estimate="${x.rec.id}">EST-${esc(x.rec.no)}</span> · ${esc(Store.estContact(x.rec).name)}`;
+  return `
+  <div class="section-title">Sent, waiting for a signature</div>
+  <div class="card" data-wv-waiting>${waiting.length ? waiting.map(x => `
+    <div class="money-row" style="align-items:flex-start">
+      <span class="mr-label"><span class="t-strong">${esc(x.ask.title)}</span><br>
+        <span class="t-sub">${who(x)}</span></span>
+      <span class="mr-val t-sub" style="text-align:right;max-width:50%">${waiverAskStatus(x)}</span>
+    </div>`).join("")
+    : `<div class="empty" style="padding:20px">Nothing out waiting for a signature.</div>`}</div>
+
+  <div class="section-title" style="margin-top:20px">Open jobs without their usual waiver</div>
+  <div class="card" data-wv-missing>${missing.length ? missing.map(({ j, missing }) => `
+    <div class="money-row clickable" data-job="${j.id}" style="align-items:flex-start;cursor:pointer">
+      <span class="mr-label"><span class="t-strong">PO ${esc(j.no)}</span> · ${esc(custName(j.customerId))}<br>
+        <span class="t-sub">${missing.map(t => esc(t.title)).join("; ")}</span></span>
+      <span class="mr-val t-sub" style="white-space:nowrap">${j.scheduledDate ? esc(fmtDate(j.scheduledDate)) : "not scheduled"}</span>
+    </div>`).join("")
+    : `<div class="empty" style="padding:20px">Every open job has the waivers its type usually gets.</div>`}</div>
+  <p class="t-sub" style="margin-top:8px;max-width:70ch">"Usually" is the waivers you've set for each type of work.
+    A job only shows here while it's open; a waiver sent by link counts as dealt with once the link is made.</p>`;
 }
 
 function viewWaiverTemplates(){
@@ -13124,6 +13204,8 @@ document.addEventListener("click", e => {
     toast("Moved to dealt with", "ok");
     return;
   }
+  const leadView = hit("[data-lead-view]");
+  if (leadView) return openLeadView(leadView.dataset.leadView);
   const leadBack = hit("[data-lead-back]");
   if (leadBack){
     Store.leadReopen(leadBack.dataset.leadBack);
