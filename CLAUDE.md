@@ -173,6 +173,16 @@ frozen copy, once; `convertEstimate` moves one signed with the estimate onto
 the job. `sign.html` routes on `payload.kind` (`renderWaiver`). An unsent one
 can be taken off; one in a live link can't. `tests/waiverlink.js`.
 
+**It tells him when it is out of date.** An installed app kept in the
+background never reloads, so `sw.js` being network-first only helps when it
+is opened fresh — on Dec 5 his phone was still on the build before waiver
+links and he sent "on my way" without one. `Update` fetches the page every
+time it comes to the front (and every 30 minutes), compares the inline
+script and style text to what is running, and shows "A new version of the
+app is ready" with an Update button. It reloads only on his tap, asks first
+if a window is open, and says nothing when it can't reach the server.
+`tests/update.js`.
+
 **His own Google Calendar shows on the board.** The `Cal` module reads it
 through the `personal-calendar` Edge Function; `Cal.knows(d)` gates everything,
 so a day that has not been read is never drawn as free, and `personalStrip`
@@ -343,11 +353,9 @@ re-tagging can never change an estimate already out for signature.
   and they are attached to live jobs. Flagged repeatedly. Still open.
 - Stripe: bank account → Stripe account → webhook. The one-tap receipt prompt
   is designed but parked until that lands.
-- **`stripe-paid`'s source is in neither repo.** Victor reports it is at
-  `poseidon-website/supabase/functions/stripe-paid/index.ts` with a full
-  `verifyStripeSignature()` over `crypto.subtle` — 300s timestamp tolerance,
-  HMAC-SHA256, constant-time compare, run before anything else. That is not in
-  git on `main` and `git log --all` finds no trace of it, so it was presumably
-  read out of the Supabase dashboard. Nobody can review or reproducibly
-  redeploy it as things stand. Before real cards: get it committed, and set the
-  Stripe webhook endpoint plus `STRIPE_WEBHOOK_SECRET`.
+- **`stripe-paid`'s source is now in git**, at
+  `poseidon-website/supabase/functions/stripe-paid/index.ts` (website commit
+  d70fa14), with `verifyStripeSignature()` checked before anything else.
+  Whether the deployed function matches that file, and whether the Stripe
+  webhook endpoint and `STRIPE_WEBHOOK_SECRET` are set, has not been checked
+  by any session. Ask for proof before real cards.

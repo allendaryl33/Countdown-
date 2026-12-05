@@ -866,6 +866,16 @@ tr[data-line-row] td{vertical-align:top;padding:6px}
 .pick-head .sub{font-size:12.5px;color:var(--muted)}
 .pick-head .when{margin-left:auto;font-size:12px;color:var(--muted)}
 
+/* A newer copy of the app is on the server than the one running. */
+#update-bar{position:fixed;left:16px;right:16px;margin:0 auto;max-width:460px;top:calc(10px + env(safe-area-inset-top));
+  z-index:400;display:flex;align-items:center;gap:10px;
+  background:var(--navy);color:#fff;border-radius:9px;padding:10px 12px 10px 15px;
+  box-shadow:0 6px 20px rgba(10,25,45,.3);font-size:14px}
+#update-bar span{flex:1}
+#update-bar .btn{flex:none}
+#update-bar [data-update-later]{background:transparent;border:0;color:#cfd8e3;font-size:20px;line-height:1;padding:2px 4px;cursor:pointer}
+@media print{#update-bar{display:none!important}}
+
 /* ---------- Toast ---------- */
 #toasts{position:fixed;bottom:20px;right:20px;z-index:300;display:flex;flex-direction:column;gap:8px}
 .toast{
@@ -14492,6 +14502,69 @@ window.addEventListener("online", () => Cloud.syncNow({ quiet:true }));
    installed app serving yesterday's build. Registering it is harmless when
    reminders are off, so it goes up either way. */
 Nudge.register();
+
+/* Is this the newest copy of the app?
+
+   The worker fetches the newest page every time the app OPENS — but an
+   installed app kept alive in the background never opens again. It just
+   comes back to the front, still running whatever it loaded days ago. On
+   Dec 5 that meant the waiver links he had been told were live weren't on
+   his phone at all, and he sent "on my way" without one.
+
+   So, while it runs, it asks the server for the page and compares the code
+   to what is running. Different → a bar that says so, and reloads only when
+   he taps it: a reload under his thumb mid-edit would cost him what he
+   typed. If the check can't reach the server it says nothing, because it
+   has learned nothing — it never claims the app is up to date. */
+const Update = {
+  ready: false, last: 0, dismissed: false,
+  code(doc){
+    return [...doc.querySelectorAll("script:not([src]), style")].map(n => n.textContent).join("\n<>\n");
+  },
+  async check(){
+    if (!/^https?:$/.test(location.protocol) || this.ready || navigator.onLine === false) return;
+    if (Date.now() - this.last < 60000) return;
+    this.last = Date.now();
+    try {
+      const url = location.pathname + "?update-check=" + Date.now();
+      const r = await fetch(url, { cache: "no-store" });
+      if (!r.ok) return;
+      const html = await r.text();
+      const there = this.code(new DOMParser().parseFromString(html, "text/html"));
+      if (!there.trim()) return;                       // not the app — say nothing
+      if (there !== this.code(document)){ this.ready = true; this.show(); }
+    } catch (_){ /* no signal: nothing learned, nothing said */ }
+  },
+  show(){
+    if (this.dismissed || document.getElementById("update-bar")) return;
+    const bar = document.createElement("div");
+    bar.id = "update-bar"; bar.setAttribute("role", "status");
+    bar.innerHTML = `<span>A new version of the app is ready.</span>
+      <button class="btn primary sm" data-update-now>Update</button>
+      <button data-update-later aria-label="Not now">×</button>`;
+    document.body.appendChild(bar);
+  },
+  reload(){
+    const open = document.getElementById("modal-root");
+    if (open && open.children.length &&
+        !confirmed("Something is still open.\n\nUpdating reloads the app. Anything you haven't saved in the open window will be lost.", () => this.reload(), { yes:"Update now" }))
+      return;
+    location.reload();
+  }
+};
+document.addEventListener("click", e => {
+  if (e.target.closest("[data-update-now]")) Update.reload();
+  else if (e.target.closest("[data-update-later]")){
+    Update.dismissed = true;                           // until the next time it comes to the front
+    const b = document.getElementById("update-bar"); if (b) b.remove();
+  }
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  if (Update.ready){ Update.dismissed = false; Update.show(); } else Update.check();
+});
+setTimeout(() => Update.check(), 5000);
+setInterval(() => { if (document.visibilityState === "visible") Update.check(); }, 30*60000);
 
 /* Dropped while Messages was in front: pick the question back up. */
 if (Store.data.settings.pendingSend) resumePendingSend();
