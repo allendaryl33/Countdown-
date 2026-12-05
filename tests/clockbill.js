@@ -154,6 +154,25 @@ const errs=[];
     if (!r.link) throw new Error('no way to get to the job from there');
   });
 
+  /* R7-a, Nov 30: he answered "They are meant to differ" inside PO 1004B,
+     the question there went, and the Invoices banner kept naming it. */
+  await t('answered "meant to differ" in the job, it leaves the Invoices banner — and the banner hides', async () => {
+    const others = await pg.evaluate(() => Store.clockedNotBilled().length);
+    await pg.evaluate(i => openJob(i), jid); await pg.waitForTimeout(300);
+    await pg.click('[data-ignore-clock]'); await pg.waitForTimeout(450);
+    await pg.evaluate(() => { closeModal(); go("invoices"); render(); }); await pg.waitForTimeout(300);
+    if (await pg.$(`.clockwarn [data-job="${jid}"]`)) throw new Error('still listed after he answered');
+    const left = await pg.evaluate(() => Store.clockedNotBilled().length);
+    if (left !== others - 1) throw new Error(others + ' → ' + left);
+    if (!left && await pg.$('.clockwarn')) throw new Error('nothing undecided, but the banner is still up');
+  });
+  await t('and it comes back on the banner if the clock moves on, like inside the job', async () => {
+    await pg.evaluate(i => { const j = Store.job(i), end = Date.now();
+      j.timeEntries.push({ id: uid("te"), startedAt: end - 3600000, endedAt: end, note:"" }); Store.save(); render(); }, jid);
+    await pg.waitForTimeout(300);
+    if (!await pg.$(`.clockwarn [data-job="${jid}"]`)) throw new Error('an hour more and it stayed quiet');
+  });
+
   await b.close();
   if (errs.length){
     console.log('\n' + errs.length + ' problem(s)');

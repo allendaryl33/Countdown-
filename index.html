@@ -4116,13 +4116,21 @@ const Store = {
      job with twelve hours on the clock, no billable hours and no parts is
      worth nothing, drops out of the list, and is never asked about again.
      Nothing errors. He simply never invoices it. */
+  /* Only the undecided ones. He answered "They are meant to differ" on PO
+     1004B (a $0 return visit on a flat job paid in full) and the question
+     inside the job went, but this list worked it out again from the raw
+     hours and kept naming it (R7-a). It now reads the same answer the job
+     does, so the two can't disagree. A changed clock is a new number, and
+     asks again, the same as inside the job. */
+  clockedHours(j){ return Math.round(hoursOf(this.totalMs(j)) * 4) / 4; },
   clockedNotBilled(){
     return this.data.jobs.filter(j =>
       j.status === "complete"
       && !this.isBilledWithAnother(j)
       && (!j.payment || j.payment.status === "unbilled")
       && this.jobTotal(j) <= 0
-      && this.totalMs(j) > 0);
+      && this.totalMs(j) > 0
+      && j.clockOkAt !== this.clockedHours(j));
   },
 
   invPaid(){
@@ -8167,7 +8175,7 @@ function openJob(id){
      is charged for. Nothing has ever copied one into the other, which is how
      twelve hours on site can sit beside a zero on the invoice without a
      single thing going wrong on screen. */
-  const clockedH = Math.round(hoursOf(Store.totalMs(j)) * 4) / 4;
+  const clockedH = Store.clockedHours(j);
   const clockGap = clockedH > 0 && !Store.jobIsFlat(j)
                  && Math.abs(clockedH - (Number(j.laborHours) || 0)) >= 0.25
                  && j.clockOkAt !== clockedH;
@@ -13052,7 +13060,7 @@ document.addEventListener("click", e => {
     /* Written down rather than just hidden: a flat job, travel he is not
        charging for, two of them on site. Next time the clock moves it asks
        again, because by then it is a different number. */
-    j.clockOkAt = Math.round(hoursOf(Store.totalMs(j)) * 4) / 4;
+    j.clockOkAt = Store.clockedHours(j);
     Store.addLog(j, "Clock and bill are meant to differ here");
     Store.save(); render(); openJob(j.id);
     return;
