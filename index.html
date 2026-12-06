@@ -6763,7 +6763,7 @@ function askBillTogether(childId, parentId, cell){
         <strong>PO ${esc(child.no)}</strong> would stay its own job, with its own
         day and its own photos, but it stops raising an invoice of its own.
         What it comes to goes on job <strong>PO ${esc(parent.no)}</strong> instead,
-        so she gets one bill.</p>
+        so the customer gets one bill.</p>
       <div class="card" style="margin:12px 0">
         <div class="money-row"><span class="mr-label">PO ${esc(parent.no)} ·
           ${esc(Store.workLabel(parent.type, parent.service))}</span>
@@ -8036,7 +8036,10 @@ function viewData(){
               <input class="input" id="set-terms" type="number" min="0" step="1"
                      style="margin-top:8px;display:${(d.settings.invoiceTermsMode||"days")==="days"?"block":"none"}"
                      value="${esc(d.settings.invoiceTerms)}" aria-label="Days">
-              <div class="hint">What the invoice prints where a due date would go.</div></div>
+              <div class="hint">What the invoice prints where a due date would go.</div>
+              ${(d.settings.invoiceTermsMode||"days") === "days" && !(Number(d.settings.invoiceTerms) > 0) ? `
+              <div class="hint" data-terms-zero style="color:var(--amber)">At 0 days the invoice prints no due date at all.
+                Put in a number of days, or pick "On completion of work".</div>` : ""}</div>
             <div class="field"><label>Note on invoices</label>
               <input class="input" id="set-invnote" value="${esc(d.settings.invoiceNote)}"
                      placeholder="e.g. Thanks very much for the work."></div>
@@ -8112,10 +8115,9 @@ function viewData(){
             <input type="checkbox" id="set-signshort" style="width:auto;margin-top:3px"
                    ${Store.data.settings.signShort ? "checked" : ""}>
             <span><strong>Short links</strong>
-              <div class="hint" style="margin-top:3px">Tick this only once whoever hosts that
-                page has filled in <code>BAKED_URL</code> and <code>BAKED_KEY</code> at the top
-                of it. Links then carry nothing but the code — about 66 characters instead of
-                210. Tick it before that's done and your customers get a link that won't open.</div></span>
+              <div class="hint" style="margin-top:3px" data-short-hint>Makes the links you text much shorter.
+                Leave it off unless whoever looks after your website (Victor) has told you the signing
+                page is set up for short links. Ticked too early, customers get a link that won't open.</div></span>
           </label>
           <button class="btn primary" data-action="save-settings">Save it</button>
           ${(() => {
@@ -8288,8 +8290,12 @@ function viewData(){
       <div class="card" style="margin-top:16px">
         <div class="card-head"><h3>Danger zone</h3></div>
         <div class="card-body">
-          <p class="t-sub" style="margin-top:0">Wipes everything in this browser and reloads the sample day.</p>
-          <button class="btn danger" data-action="reset">Reset to sample data</button>
+          <details data-reset-wrap>
+            <summary class="t-sub" style="cursor:pointer">Wipe this browser and start again from sample data…</summary>
+            <p class="t-sub" style="margin:10px 0">Wipes everything in this browser and reloads the sample day.
+              It asks once more before it does.</p>
+            <button class="btn danger" data-action="reset">Reset to sample data</button>
+          </details>
         </div>
       </div>
     </div>
@@ -8603,7 +8609,7 @@ function openJob(id){
               : `<button class="btn sm" data-addon-want="${j.id}:${a.id}">They want it →</button>`}</span></div>`;
         }).join("")}
         <div class="t-sub" style="margin-top:4px">Quoted up front, only if needed. "They want it" makes a change of scope
-          at that price for her to sign; it bills on this PO's invoice.</div>
+          at that price for the customer to sign; it bills on this PO's invoice.</div>
       </div></div>` : ""}
       <div class="section-title" style="margin-top:22px">Parts &amp; labor</div>
       <table style="border:1px solid var(--line);border-radius:6px">
@@ -8881,8 +8887,7 @@ function openJob(id){
         <button class="btn" data-add-note="${j.id}">Add note</button>
       </div>
       <ul class="timeline">
-        ${(j.log||[]).slice().reverse().map(l => `<li>${esc(l.text)}<span class="ts">${esc(fmtStamp(l.ts))}</span></li>`).join("")
-          || `<li class="t-sub">Job created.<span class="ts">${esc(fmtStamp(j.createdAt))}</span></li>`}
+        ${timelineHtml(j.log, `<li class="t-sub">Job created.<span class="ts">${esc(fmtStamp(j.createdAt))}</span></li>`)}
       </ul>
     </div>
     <div class="modal-foot">
@@ -9261,7 +9266,7 @@ function openEstimate(id){
 
       <div class="section-title" style="margin-top:22px">Options
         <span class="t-sub" style="text-transform:none;letter-spacing:0">${opts.length
-          ? "— she picks one; signing it declines the rest"
+          ? "— the customer picks one; signing it declines the rest"
           : "— quote the same job two or three ways"}</span></div>
       <div class="card estopts"><div class="card-body">
         ${opts.map(o => {
@@ -9288,7 +9293,7 @@ function openEstimate(id){
             opts.length === 0
               ? "One price right now. Hit + Option and what's below becomes Option 1, then add the second."
               : opts.length === 1
-                ? "One option isn't a choice yet — add the second and she gets both prices in the one link."
+                ? "One option isn't a choice yet — add the second and the customer gets both prices in the one link."
                 : (() => {
                     const r = Store.estimateRange(e);
                     return r ? `${r.n} to choose from, ${esc(money(r.lo))} to ${esc(money(r.hi))}.`
@@ -9395,12 +9400,12 @@ function openEstimate(id){
           <input class="input" id="addon-desc" placeholder="e.g. Toilet pull and reset, if there's no clean-out access">
           <input class="input num" style="width:110px;flex:0 0 110px" id="addon-price" type="text" inputmode="decimal" placeholder="0.00">
           <button class="btn sm" data-addon-add="${e.id}">Add</button></div>
-        <div class="t-sub" style="margin-top:6px">She sees these under the price, marked "only if needed, and only with your OK".
-          If one is needed on the day, "They want it" on the job turns it into a change of scope she signs then.</div>
+        <div class="t-sub" style="margin-top:6px">The customer sees these under the price, marked "only if needed, and only with your OK".
+          If one is needed on the day, "They want it" on the job turns it into a change of scope they sign then.</div>
       </div></div>
 
       <div class="section-title" style="margin-top:22px">Waivers to sign with it
-        <span class="t-sub" style="text-transform:none;letter-spacing:0">— optional; after she approves, the same page has her sign these</span></div>
+        <span class="t-sub" style="text-transform:none;letter-spacing:0">— optional; after the customer approves, the same page asks them to sign these</span></div>
       <div class="card" data-est-waivers="${e.id}"><div class="card-body" style="padding:10px 14px">
         ${(() => {
           const signed = Store.signedForEstimate(e.id);
@@ -9426,12 +9431,14 @@ function openEstimate(id){
         <button class="btn" data-est-note="${e.id}">Add note</button>
       </div>
       <ul class="timeline">
-        ${(e.log||[]).slice().reverse().map(l => `<li>${esc(l.text)}<span class="ts">${esc(fmtStamp(l.ts))}</span></li>`).join("")
-          || `<li class="t-sub">Estimate created.<span class="ts">${esc(fmtStamp(e.createdAt))}</span></li>`}
+        ${timelineHtml(e.log, `<li class="t-sub">Estimate created.<span class="ts">${esc(fmtStamp(e.createdAt))}</span></li>`)}
       </ul>
+      <div data-del-est-zone style="margin-top:28px;padding-top:14px;border-top:1px solid var(--line)">
+        <button class="btn danger sm" data-del-estimate="${e.id}">Delete estimate</button>
+        <span class="t-sub" style="margin-left:6px">Asks before it deletes.</span>
+      </div>
     </div>
     <div class="modal-foot">
-      <button class="btn danger sm" data-del-estimate="${e.id}">Delete estimate</button>
       <div class="spacer"></div>
       <button class="btn" data-close>Close</button>
     </div>`, { wide:true, noFocus:true });
@@ -9492,9 +9499,9 @@ function openEstimateForm(id, scopeJobId){
       <input type="hidden" id="e-scopeof" value="${esc(scopeJob ? scopeJob.id : "")}">
       ${scopeJob ? `<div class="card" style="margin-bottom:14px;background:var(--blue-soft,#eef5fb)">
         <div class="t-strong">A change of scope on PO ${esc(scopeJob.no)}</div>
-        <div class="t-sub" style="margin-top:3px">Quote only the extra work. When she
+        <div class="t-sub" style="margin-top:3px">Quote only the extra work. When the customer
           approves it, it becomes its own job on the board — its own day, its own
-          photos — but it goes onto PO ${esc(scopeJob.no)}'s invoice, so she gets
+          photos — but it goes onto PO ${esc(scopeJob.no)}'s invoice, so they get
           one bill. If that invoice has already gone out by then it stays separate,
           and the job log will say so.</div></div>` : ""}
 
@@ -9767,7 +9774,7 @@ function openWaiverSend(tplId, kind, id){
     <div class="modal-body">
       <p class="t-sub" style="margin-top:0">${kind === "job"
         ? "They get a link, read this on their own phone, tick each line and sign. It comes back here by itself."
-        : "It goes out with the estimate's signing link. Once she approves the estimate, the same page has her sign this next."}
+        : "It goes out with the estimate's signing link. Once the customer approves the estimate, the same page asks them to sign this next."}
         This exact text is what they sign — changing the template later won't change it.</p>
       <div class="waiver-body" style="border:1px solid var(--line);border-radius:7px;padding:14px 16px;background:#fafcfd;max-height:260px;overflow:auto">
         ${body.map(pp => `<p>${esc(pp)}</p>`).join("")}
@@ -10287,7 +10294,7 @@ async function previewInvoice(id){
           <div class="card-body">
             <div class="t-strong">On this invoice</div>
             <div class="t-sub" style="margin:2px 0 8px">
-              ${esc(custName(j.customerId))}'s work. Tick what she is paying for now \u2014
+              ${esc(custName(j.customerId))}'s work. Tick what they are paying for now \u2014
               leave the rest and invoice it later.</div>
             <label class="cal-row">
               <input type="checkbox" checked disabled>
@@ -10378,7 +10385,7 @@ function photosPanel(kind, rec){
           <figure class="ph-cell${p.tag === "before" || p.tag === "after" ? " tag-" + p.tag : ""}"
                   data-ph-open="${p.id}">
             <div class="ph-img" data-ph-img="${p.id}"></div>
-            ${p.tag ? `<figcaption class="ph-tag">${esc(p.tag)}</figcaption>` : ""}
+            ${p.tag ? `<figcaption class="ph-tag">${esc(photoCaption(rec, p))}</figcaption>` : ""}
             ${!p.up ? `<span class="ph-up" title="${esc(p.lastError || "Waiting for a signal")}">↑</span>` : ""}
           </figure>`).join("")}
       </div>`
@@ -10549,6 +10556,41 @@ async function openPhoto(pid){
         photo.size ? " · " + Math.round(photo.size/1024) + " KB" : ""}</span>
       <button class="btn danger sm" data-ph-del="${kind}:${rec.id}:${pid}">Delete</button>
     </div>`, { wide:true, noFocus:true });
+}
+
+/* R8w: five photos all captioned "receipt" can't be told apart. A receipt
+   says its date and how many Materials lines point at it. */
+function photoCaption(rec, p){
+  if (p.tag !== "receipt") return p.tag;
+  const d = p.receiptDate || (p.takenAt ? ymd(new Date(p.takenAt)) : "");
+  const n = (rec.materials || []).filter(m => m.receiptPhoto === p.id).length;
+  return ["receipt", d ? fmtDate(d) : "", n ? n + " line" + (n === 1 ? "" : "s") : ""].filter(Boolean).join(" · ");
+}
+
+/* R8w: twenty "Photo added / deleted / labelled" lines in a row buried the
+   payment and status changes. Runs of photo entries show as one line that
+   opens; the log itself is untouched. */
+function timelineHtml(log, empty){
+  const items = (log || []).slice().reverse();
+  if (!items.length) return empty;
+  const out = [];
+  for (let i = 0; i < items.length; ){
+    if (/^Photo /.test(items[i].text || "")){
+      let k = i; while (k < items.length && /^Photo /.test(items[k].text || "")) k++;
+      const run = items.slice(i, k);
+      if (run.length >= 3){
+        const n = re => run.filter(l => re.test(l.text)).length;
+        const parts = [[n(/^Photo added/), "added"], [n(/^Photo deleted/), "deleted"], [n(/^Photo label/), "relabelled"]]
+          .filter(x => x[0]).map(x => x[0] + " " + x[1]);
+        out.push(`<li data-log-photos><details><summary style="cursor:pointer">Photos: ${esc(parts.join(", "))}</summary>
+          <ul style="margin:6px 0 0;padding-left:16px">${run.map(l => `<li class="t-sub">${esc(l.text)} · ${esc(fmtStamp(l.ts))}</li>`).join("")}</ul>
+          </details><span class="ts">${esc(fmtStamp(run[0].ts))}</span></li>`);
+        i = k; continue;
+      }
+    }
+    out.push(`<li>${esc(items[i].text)}<span class="ts">${esc(fmtStamp(items[i].ts))}</span></li>`); i++;
+  }
+  return out.join("");
 }
 
 /* ---------- Materials, shared by jobs and estimates ----------
